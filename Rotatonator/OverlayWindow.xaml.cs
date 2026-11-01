@@ -56,6 +56,7 @@ namespace Rotatonator
 
             // Subscribe to rotation events
             rotationManager.HealCastDetected += OnHealCastDetected;
+            rotationManager.HealInterrupted += OnHealInterrupted;
             rotationManager.PlayerTurnStarting += OnPlayerTurnStarting;
             rotationManager.PlayerTurnNow += OnPlayerTurnNow;
 
@@ -201,6 +202,7 @@ namespace Rotatonator
                 {
                     HealerName = e.HealerName,
                     TargetName = e.TargetName,
+                    Score = e.HealerScore,
                     CastTime = e.CastTime,
                     TotalTime = 10.0, // Complete Heal cast time is ~10 seconds
                     IsPlayerCast = e.IsPlayerCast,
@@ -209,6 +211,25 @@ namespace Rotatonator
                 };
 
                 activeHeals.Add(viewModel);
+            });
+        }
+
+        private void OnHealInterrupted(object? sender, HealInterruptedEventArgs e)
+        {
+            Dispatcher.Invoke(() =>
+            {
+                for (int i = activeHeals.Count - 1; i >= 0; i--)
+                {
+                    if (activeHeals[i].HealerName.Equals(e.HealerName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Console.WriteLine($"[Overlay] Marking cast bar as INTERRUPTED for healer: {e.HealerName}");
+                        var heal = activeHeals[i];
+                        heal.IsInterrupted = true;
+                        heal.InterruptedAt = DateTime.Now;
+                        heal.TimeRemaining = "INTERRUPTED!";
+                        heal.InterruptFlashState = true;
+                    }
+                }
             });
         }
 
@@ -315,6 +336,22 @@ namespace Rotatonator
             for (int i = activeHeals.Count - 1; i >= 0; i--)
             {
                 var heal = activeHeals[i];
+
+                // If interrupted, flash red for 1.5 seconds before removing the bar
+                if (heal.IsInterrupted)
+                {
+                    var interruptedElapsed = now - (heal.InterruptedAt ?? now);
+                    if (interruptedElapsed.TotalSeconds >= 1.5)
+                    {
+                        activeHeals.RemoveAt(i);
+                    }
+                    else
+                    {
+                        heal.InterruptFlashState = !heal.InterruptFlashState;
+                    }
+                    continue;
+                }
+
                 var elapsed = now - heal.CastTime;
                 var remaining = TimeSpan.FromSeconds(10) - elapsed; // CH cast time ~10s
 
@@ -339,6 +376,7 @@ namespace Rotatonator
         {
             updateTimer.Stop();
             rotationManager.HealCastDetected -= OnHealCastDetected;
+            rotationManager.HealInterrupted -= OnHealInterrupted;
             rotationManager.PlayerTurnStarting -= OnPlayerTurnStarting;
             rotationManager.PlayerTurnNow -= OnPlayerTurnNow;
             ttsService?.Dispose();
@@ -397,13 +435,46 @@ namespace Rotatonator
         private string timeRemaining = "10.0s";
         private double progressValue = 0;
         private bool isInRecastDelay = false;
+        private bool isInterrupted = false;
+        private bool interruptFlashState = false;
 
         public string HealerName { get; set; } = "";
         public string TargetName { get; set; } = "";
+        public int Score { get; set; }
         public DateTime CastTime { get; set; }
         public double TotalTime { get; set; }
         public bool IsPlayerCast { get; set; }
         public TimeSpan ChainDelay { get; set; } = TimeSpan.FromSeconds(6);
+        public DateTime? InterruptedAt { get; set; }
+
+        public bool IsInterrupted
+        {
+            get => isInterrupted;
+            set
+            {
+                isInterrupted = value;
+                OnPropertyChanged(nameof(IsInterrupted));
+                OnPropertyChanged(nameof(CardBackground));
+                OnPropertyChanged(nameof(CardBorderBrush));
+                OnPropertyChanged(nameof(CardBorderThickness));
+                OnPropertyChanged(nameof(BarColor));
+                OnPropertyChanged(nameof(TextColor));
+            }
+        }
+
+        public bool InterruptFlashState
+        {
+            get => interruptFlashState;
+            set
+            {
+                interruptFlashState = value;
+                OnPropertyChanged(nameof(InterruptFlashState));
+                OnPropertyChanged(nameof(CardBackground));
+                OnPropertyChanged(nameof(CardBorderBrush));
+                OnPropertyChanged(nameof(BarColor));
+                OnPropertyChanged(nameof(TextColor));
+            }
+        }
 
         public string TimeRemaining
         {
@@ -436,14 +507,62 @@ namespace Rotatonator
             }
         }
 
-        public Brush TextColor => IsPlayerCast 
-            ? new SolidColorBrush(Color.FromRgb(76, 175, 80)) 
-            : Brushes.White;
+        public Brush CardBackground
+        {
+            get
+            {
+                if (IsInterrupted)
+                {
+                    return InterruptFlashState
+                        ? new SolidColorBrush(Color.FromRgb(210, 30, 30))   // Bright red flash
+                        : new SolidColorBrush(Color.FromRgb(90, 15, 15));   // Dark red flash
+                }
+                return new SolidColorBrush(Color.FromRgb(34, 34, 34));      // Normal #222222
+            }
+        }
+
+        public Brush CardBorderBrush
+        {
+            get
+            {
+                if (IsInterrupted)
+                {
+                    return InterruptFlashState
+                        ? new SolidColorBrush(Color.FromRgb(255, 100, 100))
+                        : new SolidColorBrush(Color.FromRgb(220, 40, 40));
+                }
+                return Brushes.Transparent;
+            }
+        }
+
+        public Thickness CardBorderThickness => IsInterrupted ? new Thickness(1.5) : new Thickness(0);
+
+        public Brush TextColor
+        {
+            get
+            {
+                if (IsInterrupted)
+                {
+                    return InterruptFlashState
+                        ? Brushes.White
+                        : new SolidColorBrush(Color.FromRgb(255, 180, 180));
+                }
+                return IsPlayerCast 
+                    ? new SolidColorBrush(Color.FromRgb(76, 175, 80)) 
+                    : Brushes.White;
+            }
+        }
 
         public Brush BarColor
         {
             get
             {
+                if (IsInterrupted)
+                {
+                    return InterruptFlashState
+                        ? new SolidColorBrush(Color.FromRgb(255, 60, 60))
+                        : new SolidColorBrush(Color.FromRgb(140, 20, 20));
+                }
                 // Red while in recast delay
                 if (IsInRecastDelay)
                 {
@@ -460,11 +579,12 @@ namespace Rotatonator
         {
             get
             {
+                string healerWithScore = $"{HealerName} ({Score})";
                 if (!string.IsNullOrWhiteSpace(TargetName))
                 {
-                    return $"{HealerName} → {TargetName}";
+                    return $"{healerWithScore} → {TargetName}";
                 }
-                return HealerName;
+                return healerWithScore;
             }
         }
 

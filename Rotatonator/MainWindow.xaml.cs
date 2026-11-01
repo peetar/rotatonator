@@ -21,6 +21,7 @@ namespace Rotatonator
         private readonly CloudSyncService cloudSyncService = new CloudSyncService();
         private readonly DiscordWebhookService discordWebhookService = new DiscordWebhookService();
         private readonly RespawnTimerService respawnTimerService = new RespawnTimerService();
+        private readonly HealScoreTracker healScoreTracker = new HealScoreTracker();
         private bool isInitializing = true;
 
         private void UpdateLogMonitorUI(bool isMonitoring)
@@ -113,8 +114,13 @@ namespace Rotatonator
             respawnTimerService.TimersChanged += (s, e) => UpdateActiveTimersButton();
             respawnTimerService.TimerExpired += OnRespawnTimerExpired;
 
+            // Wire up Perfect CH scoreboard
+            healScoreTracker.ScoresChanged += (s, e) => RefreshScoreboardUI();
+            ChainHealersTextBox.TextChanged += (s, e) => RefreshScoreboardUI();
+
             isInitializing = false;
             UpdateActiveTimersButton();
+            RefreshScoreboardUI();
         }
 
         private void LoadSavedSettings()
@@ -432,14 +438,51 @@ namespace Rotatonator
             }
         }
 
-        private void ExportDelayOnly()
+        private void CopyToClipboardWithFeedback(string textToCopy, string label)
+        {
+            Clipboard.SetText(textToCopy);
+            try
+            {
+                System.Media.SystemSounds.Asterisk.Play();
+            }
+            catch
+            {
+                // Ignore if system sound fails
+            }
 
+            if (ClipboardOutputTextBox != null)
+            {
+                ClipboardOutputTextBox.Text = textToCopy;
+            }
+            if (StatusTextBlock != null)
+            {
+                StatusTextBlock.Text = $"✓ {label} copied to clipboard ({DateTime.Now:HH:mm:ss})";
+                StatusTextBlock.Foreground = System.Windows.Media.Brushes.LimeGreen;
+            }
+        }
+
+        private void ShowExportError(string errorMessage)
+        {
+            try
+            {
+                System.Media.SystemSounds.Hand.Play();
+            }
+            catch { }
+
+            if (StatusTextBlock != null)
+            {
+                StatusTextBlock.Text = $"⚠ {errorMessage}";
+                StatusTextBlock.Foreground = System.Windows.Media.Brushes.OrangeRed;
+            }
+        }
+
+        private void ExportDelayOnly()
         {
             try
             {
                 int delay = currentChainInterval;
                 string exportText = $"/rs Rotatonator set_delay: {delay}";
-                Clipboard.SetText(exportText);
+                CopyToClipboardWithFeedback(exportText, $"Delay ({delay}s)");
             }
             catch
             {
@@ -458,7 +501,7 @@ namespace Rotatonator
 
                 if (healers.Count == 0)
                 {
-                    MessageBox.Show("No healers to export.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    ShowExportError("No healers to export.");
                     return;
                 }
 
@@ -474,7 +517,7 @@ namespace Rotatonator
                 int delay = (int)currentChainInterval;
                 string exportText = $"/rs Rotatonator set_chain: {chainParts}, set_delay: {delay}";
 
-                Clipboard.SetText(exportText);
+                CopyToClipboardWithFeedback(exportText, "Chain configuration");
 
                 // If Cloud Sync is enabled, push chain to the web API
                 if (CloudSyncCheckBox.IsChecked == true)
@@ -486,12 +529,10 @@ namespace Rotatonator
                         await cloudSyncService.PushChainAsync(prefix, healers, delay, senderName);
                     });
                 }
-
-                MessageBox.Show($"Chain configuration copied to clipboard!\n\n{exportText}", "Export Successful", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Error exporting chain: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                ShowExportError($"Error exporting chain: {ex.Message}");
             }
         }
 
@@ -502,7 +543,7 @@ namespace Rotatonator
                 var playerName = PlayerNameTextBox.Text.Trim();
                 if (string.IsNullOrWhiteSpace(playerName))
                 {
-                    MessageBox.Show("Please enter your character name.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    ShowExportError("Please enter or detect your character name first.");
                     return;
                 }
 
@@ -514,7 +555,7 @@ namespace Rotatonator
 
                 if (healers.Count == 0)
                 {
-                    MessageBox.Show("No healers in the chain.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    ShowExportError("No healers in the chain.");
                     return;
                 }
 
@@ -531,14 +572,14 @@ namespace Rotatonator
 
                 if (playerPosition == -1)
                 {
-                    MessageBox.Show($"Your character '{playerName}' is not in the healer list.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    ShowExportError($"Your character '{playerName}' is not in the healer list.");
                     return;
                 }
 
                 var prefix = ChainPrefixTextBox.Text.Trim();
                 if (string.IsNullOrWhiteSpace(prefix))
                 {
-                    MessageBox.Show("Please enter a chain prefix.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    ShowExportError("Please enter a chain prefix.");
                     return;
                 }
 
@@ -548,12 +589,11 @@ namespace Rotatonator
                 // Build CH macro string
                 string chString = $"/rs {prefix} {positionString} CH - %t - %n";
 
-                Clipboard.SetText(chString);
-                MessageBox.Show($"CH macro string copied to clipboard!\n\n{chString}\n\nAdd this to your Complete Heal macro.", "Export Successful", MessageBoxButton.OK, MessageBoxImage.Information);
+                CopyToClipboardWithFeedback(chString, "CH macro string");
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Error exporting CH string: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                ShowExportError($"Error exporting CH string: {ex.Message}");
             }
         }
 
@@ -564,7 +604,7 @@ namespace Rotatonator
                 var playerName = PlayerNameTextBox.Text.Trim();
                 if (string.IsNullOrWhiteSpace(playerName))
                 {
-                    MessageBox.Show("Please enter your character name.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    ShowExportError("Please enter or detect your character name first.");
                     return;
                 }
 
@@ -576,7 +616,7 @@ namespace Rotatonator
 
                 if (healers.Count == 0)
                 {
-                    MessageBox.Show("No healers in the chain.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    ShowExportError("No healers in the chain.");
                     return;
                 }
 
@@ -592,17 +632,16 @@ namespace Rotatonator
 
                 if (playerPosition == -1)
                 {
-                    MessageBox.Show($"Your character '{playerName}' is not in the healer list.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    ShowExportError($"Your character '{playerName}' is not in the healer list.");
                     return;
                 }
 
                 string appendMacro = $"rotat:{playerPosition}, %t";
-                Clipboard.SetText(appendMacro);
-                MessageBox.Show($"Append macro copied to clipboard!\n\n{appendMacro}", "Export Successful", MessageBoxButton.OK, MessageBoxImage.Information);
+                CopyToClipboardWithFeedback(appendMacro, "Append macro");
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Error exporting append macro: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                ShowExportError($"Error exporting append macro: {ex.Message}");
             }
         }
 
@@ -782,7 +821,7 @@ namespace Rotatonator
                 }
 
                 // Create rotation manager (first time start)
-                rotationManager = new RotationManager(config);
+                rotationManager = new RotationManager(config, healScoreTracker);
 
                 // Subscribe to chain import events
                 rotationManager.ChainImported += OnChainImported;
@@ -1214,24 +1253,24 @@ namespace Rotatonator
         {
             if (ddrGraphicalOverlay == null)
             {
-                ShowMessageBox("DDR mode is not active.", "Export Scores", MessageBoxButton.OK, MessageBoxImage.Information);
+                ShowExportError("DDR mode is not active.");
                 return;
             }
             
             string scores = ddrGraphicalOverlay.ExportScores();
             if (string.IsNullOrEmpty(scores))
             {
-                ShowMessageBox("No scores to export yet.", "Export Scores", MessageBoxButton.OK, MessageBoxImage.Information);
+                ShowExportError("No DDR scores to export yet.");
                 return;
             }
             
             try
             {
-                Clipboard.SetText(scores);
+                CopyToClipboardWithFeedback(scores, "DDR Scores");
             }
             catch (Exception ex)
             {
-                ShowMessageBox($"Failed to copy to clipboard: {ex.Message}", "Export Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                ShowExportError($"Failed to copy to clipboard: {ex.Message}");
             }
         }
         
@@ -1241,6 +1280,70 @@ namespace Rotatonator
                 return;
             
             ddrGraphicalOverlay.ResetScores();
+        }
+
+        private System.Collections.Generic.List<string> GetConfiguredHealerNames()
+        {
+            if (ChainHealersTextBox == null || string.IsNullOrWhiteSpace(ChainHealersTextBox.Text))
+                return new System.Collections.Generic.List<string>();
+
+            return ChainHealersTextBox.Text
+                .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(h => h.Trim())
+                .Where(h => !string.IsNullOrWhiteSpace(h))
+                .ToList();
+        }
+
+        private void RefreshScoreboardUI()
+        {
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (ScoreboardItemsControl == null)
+                    return;
+
+                var configuredHealers = GetConfiguredHealerNames();
+                var entries = healScoreTracker.GetScoreboard(configuredHealers);
+                ScoreboardItemsControl.ItemsSource = entries;
+
+                if (ScoreboardSessionTextBlock != null)
+                {
+                    var sessionStart = healScoreTracker.SessionStart;
+                    var sessionEnd = sessionStart.AddHours(14); // 1:00 PM to 3:00 AM next day
+                    ScoreboardSessionTextBlock.Text =
+                        $"Perfect CH Window: {sessionStart:M/d h:mm tt} – {sessionEnd:M/d h:mm tt} (+1 pt when CH macro second == prev + delay)";
+                }
+            });
+        }
+
+        private void ExportScoreboardButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                var configuredHealers = GetConfiguredHealerNames();
+                string exportLine = healScoreTracker.ExportOneLine(configuredHealers);
+                if (string.IsNullOrWhiteSpace(exportLine))
+                {
+                    ShowExportError("No scoreboard entries to export yet.");
+                    return;
+                }
+
+                CopyToClipboardWithFeedback(exportLine, "Scoreboard");
+            }
+            catch (Exception ex)
+            {
+                ShowExportError($"Error exporting scoreboard: {ex.Message}");
+            }
+        }
+
+        private void ResetScoreboardButton_Click(object sender, RoutedEventArgs e)
+        {
+            healScoreTracker.Reset();
+            RefreshScoreboardUI();
+            if (StatusTextBlock != null)
+            {
+                StatusTextBlock.Text = $"Scoreboard reset ({DateTime.Now:HH:mm:ss}).";
+                StatusTextBlock.Foreground = System.Windows.Media.Brushes.Orange;
+            }
         }
     }
 }

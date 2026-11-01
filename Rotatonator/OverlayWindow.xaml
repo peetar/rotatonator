@@ -45,7 +45,9 @@
             <ItemsControl Grid.Row="2" x:Name="ActiveHealsItemsControl">
                 <ItemsControl.ItemTemplate>
                     <DataTemplate>
-                        <Border Background="#222222" 
+                        <Border Background="{Binding CardBackground}" 
+                                BorderBrush="{Binding CardBorderBrush}"
+                                BorderThickness="{Binding CardBorderThickness}"
                                 CornerRadius="5" 
                                 Padding="8" 
                                 Margin="0,3">

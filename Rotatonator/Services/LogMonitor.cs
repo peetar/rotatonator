@@ -24,6 +24,7 @@ namespace Rotatonator
         private Regex? chainMessageRegex;
         private Regex? chainImportRegex;
         private Regex? appendMacroRegex;
+        private Regex? otherInterruptedRegex;
 
         public event EventHandler<string>? PvpEventDetected;
         public event EventHandler<string>? RaidKillEventDetected;
@@ -60,6 +61,11 @@ namespace Rotatonator
 
             appendMacroRegex = new Regex(
                 @"rotat:(\d+),\s*(\S+)",
+                RegexOptions.Compiled | RegexOptions.IgnoreCase
+            );
+
+            otherInterruptedRegex = new Regex(
+                @"^(?:\[.*?\]\s+)?(?<healer>[A-Za-z]+)'s casting is interrupted",
                 RegexOptions.Compiled | RegexOptions.IgnoreCase
             );
             
@@ -101,6 +107,31 @@ namespace Rotatonator
             }
 
             return string.Join(@"[^A-Za-z0-9]*", chunks);
+        }
+
+        private string? GetLocalPlayerName()
+        {
+            if (!string.IsNullOrWhiteSpace(rotationManager.Config.PlayerName))
+            {
+                return rotationManager.Config.PlayerName.Trim();
+            }
+
+            // Fallback: extract character name from log file path (eqlog_<CharName>_<Server>.txt)
+            if (!string.IsNullOrWhiteSpace(logFilePath))
+            {
+                string filename = Path.GetFileNameWithoutExtension(logFilePath);
+                if (filename.StartsWith("eqlog_", StringComparison.OrdinalIgnoreCase))
+                {
+                    string withoutPrefix = filename.Substring(6);
+                    string[] parts = withoutPrefix.Split('_');
+                    if (parts.Length > 0 && !string.IsNullOrWhiteSpace(parts[0]))
+                    {
+                        return parts[0];
+                    }
+                }
+            }
+
+            return null;
         }
 
         public void Stop()
@@ -193,6 +224,36 @@ namespace Rotatonator
                 System.Diagnostics.Debug.WriteLine($"[LogMonitor] Error invoking RaidKillEventDetected: {ex}");
             }
 
+            // Check for spell interrupt messages:
+            // 1) "Your spell is interrupted." (local player)
+            // 2) "<HealerName>'s casting is interrupted." (other healer in chain)
+            if (line.Contains("Your spell is interrupted", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("Your casting is interrupted", StringComparison.OrdinalIgnoreCase))
+            {
+                string? localPlayer = GetLocalPlayerName();
+                if (!string.IsNullOrWhiteSpace(localPlayer))
+                {
+                    DebugLog($"Local player interrupt detected for {localPlayer}: {line}");
+                    rotationManager.OnHealInterrupted(localPlayer);
+                }
+                return;
+            }
+
+            if (otherInterruptedRegex != null && line.Contains("casting is interrupted", StringComparison.OrdinalIgnoreCase))
+            {
+                var interruptMatch = otherInterruptedRegex.Match(line);
+                if (interruptMatch.Success)
+                {
+                    string interruptedHealer = interruptMatch.Groups["healer"].Value.Trim();
+                    if (!string.IsNullOrWhiteSpace(interruptedHealer))
+                    {
+                        DebugLog($"Healer interrupt detected for {interruptedHealer}: {line}");
+                        rotationManager.OnHealInterrupted(interruptedHealer);
+                    }
+                    return;
+                }
+            }
+
             // Check for chain import message first
             if (chainImportRegex != null)
             {
@@ -282,6 +343,7 @@ namespace Rotatonator
 
                 // --- Out-of-sync macro adjustment logic ---
                 DateTime macroTime = DateTime.Now;
+                DateTime rawLogTime = macroTime;
                 DateTime? presumedStart = null;
                 // Try to parse macroTime from log line timestamp
                 int tsEnd = line.IndexOf(']');
@@ -289,7 +351,10 @@ namespace Rotatonator
                 {
                     string ts = line.Substring(1, tsEnd - 1);
                     if (DateTime.TryParse(ts, out var dt))
+                    {
                         macroTime = dt;
+                        rawLogTime = dt;
+                    }
                 }
                 // Only adjust for healers in the chain
                 if (rotationManager.Config.Healers.Contains(healerName))
@@ -332,15 +397,14 @@ namespace Rotatonator
                     catch { /* Ignore TTS errors */ }
                 }
 
-                // Pass adjusted macroTime to OnHealCast (add overload if needed)
-                // Only use adjusted macroTime if it was changed (not default)
+                // Pass adjusted macroTime and rawLogTime (exact second from log) to OnHealCast
                 if (presumedStart.HasValue && macroTime == presumedStart.Value)
                 {
-                    rotationManager.OnHealCast(healerName, targetName, macroTime);
+                    rotationManager.OnHealCast(healerName, targetName, macroTime, rawLogTime);
                 }
                 else
                 {
-                    rotationManager.OnHealCast(healerName, targetName);
+                    rotationManager.OnHealCast(healerName, targetName, null, rawLogTime);
                 }
             }
         }

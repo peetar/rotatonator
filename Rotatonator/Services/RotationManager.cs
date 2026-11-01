@@ -9,20 +9,24 @@ namespace Rotatonator
     public class RotationManager
     {
         public RotationConfig Config { get; private set; }
+        public HealScoreTracker ScoreTracker { get; }
         
         private DateTime? lastCastTime;
+        private DateTime? lastMacroLogTime;
         private string? lastCaster;
         private DispatcherTimer? playerTurnTimer;
         private DateTime? nextExpectedCastTime; // Track when the next heal should happen
 
         public event EventHandler<HealCastEventArgs>? HealCastDetected;
+        public event EventHandler<HealInterruptedEventArgs>? HealInterrupted;
         public event EventHandler<PlayerTurnEventArgs>? PlayerTurnStarting;
         public event EventHandler? PlayerTurnNow;
         public event EventHandler<ChainImportEventArgs>? ChainImported;
 
-        public RotationManager(RotationConfig config)
+        public RotationManager(RotationConfig config, HealScoreTracker? scoreTracker = null)
         {
             Config = config;
+            ScoreTracker = scoreTracker ?? new HealScoreTracker();
         }
 
         public int GetPlayerPosition()
@@ -99,15 +103,31 @@ namespace Rotatonator
             }
         }
 
-        public void OnHealCast(string healerName, string targetName = "", DateTime? adjustedCastTime = null)
+        public void OnHealCast(string healerName, string targetName = "", DateTime? adjustedCastTime = null, DateTime? rawLogTime = null)
         {
             var castTime = adjustedCastTime ?? DateTime.Now;
+            var macroLogSecond = rawLogTime ?? castTime;
             bool isPlayerCast = !string.IsNullOrWhiteSpace(Config.PlayerName) && 
                                healerName.Equals(Config.PlayerName, StringComparison.OrdinalIgnoreCase);
 
             // Find healer position in chain (1-based)
             int healerPosition = Config.Healers.FindIndex(h => 
                 h.Equals(healerName, StringComparison.OrdinalIgnoreCase)) + 1;
+
+            // Evaluate 1-point Perfect CH score for valid in-chain healers using exact log second
+            bool scoredPoint = false;
+            int healerScore = 0;
+            if (healerPosition > 0 && healerPosition <= Config.Healers.Count)
+            {
+                int delaySeconds = (int)Math.Round(Config.ChainInterval.TotalSeconds);
+                scoredPoint = ScoreTracker.RecordCast(healerName, macroLogSecond, delaySeconds, lastMacroLogTime);
+                healerScore = ScoreTracker.GetScore(healerName);
+                lastMacroLogTime = macroLogSecond;
+            }
+            else
+            {
+                healerScore = ScoreTracker.GetScore(healerName);
+            }
 
             // Calculate expected cast time for DDR mode
             DateTime? expectedCastTime = nextExpectedCastTime;
@@ -136,7 +156,9 @@ namespace Rotatonator
                 IsPlayerCast = isPlayerCast,
                 HealerPosition = healerPosition,
                 ExpectedCastTime = expectedCastTime, // May be null for first cast
-                SkipDDRScoring = skipDDRScoring
+                SkipDDRScoring = skipDDRScoring,
+                HealerScore = healerScore,
+                ScoredPoint = scoredPoint
             });
 
             lastCastTime = castTime;
@@ -147,6 +169,28 @@ namespace Rotatonator
             {
                 CalculatePlayerTurn(healerName, castTime);
             }
+        }
+
+        public void OnHealInterrupted(string healerName)
+        {
+            if (string.IsNullOrWhiteSpace(healerName)) return;
+
+            // Normalize to configured healer name casing if in chain
+            int index = Config.Healers.FindIndex(h =>
+                h.Equals(healerName, StringComparison.OrdinalIgnoreCase));
+            string normalizedName = index >= 0 ? Config.Healers[index] : healerName;
+
+            bool isPlayerCast = !string.IsNullOrWhiteSpace(Config.PlayerName) &&
+                                normalizedName.Equals(Config.PlayerName, StringComparison.OrdinalIgnoreCase);
+
+            Console.WriteLine($"[RotationManager] Heal interrupted for {normalizedName} (position {index + 1})");
+
+            HealInterrupted?.Invoke(this, new HealInterruptedEventArgs
+            {
+                HealerName = normalizedName,
+                IsPlayerCast = isPlayerCast,
+                HealerPosition = index + 1
+            });
         }
 
         private void CalculatePlayerTurn(string currentCaster, DateTime castTime)
@@ -259,6 +303,15 @@ namespace Rotatonator
         public int HealerPosition { get; set; } // 1-based position in chain
         public DateTime? ExpectedCastTime { get; set; } // When this heal should have happened (for DDR mode)
         public bool SkipDDRScoring { get; set; } // Skip DDR scoring if heal is out of normal chain timing
+        public int HealerScore { get; set; }
+        public bool ScoredPoint { get; set; }
+    }
+
+    public class HealInterruptedEventArgs : EventArgs
+    {
+        public string HealerName { get; set; } = "";
+        public bool IsPlayerCast { get; set; }
+        public int HealerPosition { get; set; }
     }
 
     public class PlayerTurnEventArgs : EventArgs
