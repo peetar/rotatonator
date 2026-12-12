@@ -28,7 +28,7 @@ namespace Rotatonator
             };
             try
             {
-                httpClient.DefaultRequestHeaders.Add("User-Agent", "Rotatonator/1.6.1 (Windows; EQ Healer Assistant)");
+                httpClient.DefaultRequestHeaders.Add("User-Agent", "Rotatonator/1.7 (Windows; EQ Healer Assistant)");
             }
             catch { }
         }

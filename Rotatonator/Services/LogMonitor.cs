@@ -19,12 +19,42 @@ namespace Rotatonator
         private readonly string logFilePath;
         private readonly RotationManager rotationManager;
         private FileSystemWatcher? fileWatcher;
+        private System.Threading.Timer? pollTimer;
         private StreamReader? logReader;
+
+        // Backup poll interval in case FileSystemWatcher events are delayed or dropped
+        // (common when another process, like EQ, keeps the log file open).
+        private const int PollIntervalMs = 250;
+
+        // Guards logReader itself (reading/closing). Never held while raising events,
+        // so Stop() on the UI thread can't deadlock against a Dispatcher.Invoke in a handler.
+        private readonly object readerLock = new object();
+
+        // Ensures only one read-and-process pass runs at a time, so lines are handled
+        // exactly once and in order. A caller that finds a pass in progress skips;
+        // the running pass or the next poll tick picks up anything new.
+        private readonly object processGate = new object();
         private long lastPosition = 0;
         private Regex? chainMessageRegex;
         private Regex? chainImportRegex;
         private Regex? appendMacroRegex;
         private Regex? otherInterruptedRegex;
+
+        // A CH line whose message ends with the word "starting" (e.g. 'D&D 333 CH - Tank - starting')
+        // is a pre-announcement printed just before the cast begins.
+        private static readonly Regex StartingSuffixRegex =
+            new Regex(@"\bstarting\W*$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        // "[timestamp] <Name> begins to cast a spell."
+        private static readonly Regex BeginsToCastRegex =
+            new Regex(@"^(?:\[.*?\]\s+)?(?<healer>[A-Za-z]+) begins to cast a spell", RegexOptions.Compiled);
+        // "Your spell is interrupted." / "Your casting is interrupted." (local player; "interruped" also accepted)
+        private static readonly Regex YourSpellInterruptedRegex =
+            new Regex(@"\bYour (?:spell|casting) is interrupt?ed", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        // "[timestamp] You begin casting <Spell>." (local player)
+        private static readonly Regex YouBeginCastingRegex =
+            new Regex(@"^(?:\[.*?\]\s+)?You begin casting", RegexOptions.Compiled);
+        private static readonly Regex StartingSuffixInTargetRegex =
+            new Regex(@"\s*-?\s*\bstarting\W*$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         public event EventHandler<string>? PvpEventDetected;
         public event EventHandler<string>? RaidKillEventDetected;
@@ -48,7 +78,7 @@ namespace Rotatonator
             // This is tolerant to sanitized separators (e.g., "D&D" showing up as "D D" in some logs).
             string configuredPrefix = rotationManager.Config.ChainPrefix ?? string.Empty;
             string prefixPattern = BuildTolerantPrefixPattern(configuredPrefix);
-            string pattern = $@"^\[.*?\]\s+.+?,\s+'{prefixPattern}\s+(\d+|[A-Za-z]+)\s+CH(?:\s+-\s+([^-]+))?";
+            string pattern = $@"^\[.*?\]\s+.+?,\s+'{prefixPattern}\s+(?<pos>\d+|[A-Za-z]+)\s+CH(?:\s+-\s+(?<target>[^-]+))?";
             chainMessageRegex = new Regex(pattern, RegexOptions.Compiled | RegexOptions.IgnoreCase);
             
             // Build regex for detecting chain import messages
@@ -65,7 +95,7 @@ namespace Rotatonator
             );
 
             otherInterruptedRegex = new Regex(
-                @"^(?:\[.*?\]\s+)?(?<healer>[A-Za-z]+)'s casting is interrupted",
+                @"^(?:\[.*?\]\s+)?(?<healer>[A-Za-z]+)'s casting is interrupt?ed",
                 RegexOptions.Compiled | RegexOptions.IgnoreCase
             );
             
@@ -85,6 +115,8 @@ namespace Rotatonator
 
             fileWatcher.Changed += OnLogFileChanged;
             fileWatcher.EnableRaisingEvents = true;
+
+            pollTimer = new System.Threading.Timer(_ => ReadNewLines(), null, PollIntervalMs, PollIntervalMs);
         }
 
         private static string BuildTolerantPrefixPattern(string configuredPrefix)
@@ -136,6 +168,9 @@ namespace Rotatonator
 
         public void Stop()
         {
+            pollTimer?.Dispose();
+            pollTimer = null;
+
             if (fileWatcher != null)
             {
                 fileWatcher.EnableRaisingEvents = false;
@@ -143,31 +178,56 @@ namespace Rotatonator
                 fileWatcher = null;
             }
 
-            logReader?.Close();
-            logReader = null;
+            lock (readerLock)
+            {
+                logReader?.Close();
+                logReader = null;
+            }
         }
 
         private void OnLogFileChanged(object sender, FileSystemEventArgs e)
         {
-            if (logReader == null) return;
+            ReadNewLines();
+        }
+
+        /// <summary>
+        /// Reads and processes any lines appended since the last read. Called from both the
+        /// FileSystemWatcher and the backup poll timer; safe to call from any thread.
+        /// </summary>
+        private void ReadNewLines()
+        {
+            if (!System.Threading.Monitor.TryEnter(processGate))
+                return;
 
             try
             {
                 var newLines = new List<(string line, DateTime? logTime)>();
-                string? line;
-                while ((line = logReader.ReadLine()) != null)
+                lock (readerLock)
                 {
-                    // Parse timestamp from log line (format: [Day Mon DD HH:MM:SS YYYY])
-                    DateTime? logTime = null;
-                    int tsEnd = line.IndexOf(']');
-                    if (line.StartsWith("[") && tsEnd > 0)
+                    if (logReader == null) return;
+
+                    // Skip the read entirely if the file hasn't grown
+                    if (logReader.BaseStream.Length <= lastPosition) return;
+
+                    string? line;
+                    while ((line = logReader.ReadLine()) != null)
                     {
-                        string ts = line.Substring(1, tsEnd - 1);
-                        if (DateTime.TryParse(ts, out var dt))
-                            logTime = dt;
+                        // Parse timestamp from log line (format: [Day Mon DD HH:MM:SS YYYY])
+                        DateTime? logTime = null;
+                        int tsEnd = line.IndexOf(']');
+                        if (line.StartsWith("[") && tsEnd > 0)
+                        {
+                            string ts = line.Substring(1, tsEnd - 1);
+                            if (DateTime.TryParse(ts, out var dt))
+                                logTime = dt;
+                        }
+                        newLines.Add((line, logTime));
                     }
-                    newLines.Add((line, logTime));
+                    lastPosition = logReader.BaseStream.Position;
                 }
+
+                // Process outside readerLock (handlers may Dispatcher.Invoke to the UI thread),
+                // but still inside processGate so lines are handled once and in order.
                 // Add all new lines to buffer first
                 foreach (var entry in newLines)
                 {
@@ -185,11 +245,14 @@ namespace Rotatonator
                 {
                     ProcessLogLine(entry.line);
                 }
-                lastPosition = logReader.BaseStream.Position;
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Error reading log: {ex.Message}");
+            }
+            finally
+            {
+                System.Threading.Monitor.Exit(processGate);
             }
         }
 
@@ -227,8 +290,8 @@ namespace Rotatonator
             // Check for spell interrupt messages:
             // 1) "Your spell is interrupted." (local player)
             // 2) "<HealerName>'s casting is interrupted." (other healer in chain)
-            if (line.Contains("Your spell is interrupted", StringComparison.OrdinalIgnoreCase) ||
-                line.Contains("Your casting is interrupted", StringComparison.OrdinalIgnoreCase))
+            // ("interruped" is also accepted.)
+            if (YourSpellInterruptedRegex.IsMatch(line))
             {
                 string? localPlayer = GetLocalPlayerName();
                 if (!string.IsNullOrWhiteSpace(localPlayer))
@@ -239,7 +302,7 @@ namespace Rotatonator
                 return;
             }
 
-            if (otherInterruptedRegex != null && line.Contains("casting is interrupted", StringComparison.OrdinalIgnoreCase))
+            if (otherInterruptedRegex != null && line.Contains("casting is interrup", StringComparison.OrdinalIgnoreCase))
             {
                 var interruptMatch = otherInterruptedRegex.Match(line);
                 if (interruptMatch.Success)
@@ -252,6 +315,23 @@ namespace Rotatonator
                     }
                     return;
                 }
+            }
+
+            // "<Name> begins to cast a spell." marks the true start of a cast announced by a
+            // "starting" line ("You begin casting ..." for the local player). RotationManager
+            // ignores it unless that healer has a recent "starting" line.
+            var beginsMatch = BeginsToCastRegex.Match(line);
+            if (beginsMatch.Success)
+            {
+                rotationManager.OnHealerBeginsCasting(beginsMatch.Groups["healer"].Value);
+                return;
+            }
+            if (YouBeginCastingRegex.IsMatch(line))
+            {
+                string? localPlayer = GetLocalPlayerName();
+                if (!string.IsNullOrWhiteSpace(localPlayer))
+                    rotationManager.OnHealerBeginsCasting(localPlayer);
+                return;
             }
 
             // Check for chain import message first
@@ -279,6 +359,9 @@ namespace Rotatonator
                     }
                 }
             }
+
+            // Detect the "starting" suffix on the original line (before any append-macro rewrite below)
+            bool isStartingLine = StartingSuffixRegex.IsMatch(line);
 
             // Check for append macro format anywhere in the line: rotat:<number_in_chain>, <target>
             // If found, synthesize a normal CH macro line so it follows the exact same code path below.
@@ -313,10 +396,16 @@ namespace Rotatonator
             if (match.Success)
             {
                 // Extract the position string (111, 222, AAA, BBB, etc.)
-                string positionStr = match.Groups[1].Value;
-                string targetName = match.Groups.Count > 2 && match.Groups[2].Success 
-                    ? match.Groups[2].Value.Trim() 
+                string positionStr = match.Groups["pos"].Value;
+                // Trim the message's closing quote when the target is the last field ("CH - Tank'")
+                string targetName = match.Groups["target"].Success
+                    ? match.Groups["target"].Value.Trim().TrimEnd('\'').Trim()
                     : "";
+                if (isStartingLine)
+                {
+                    // Handle "CH - Tank starting" (no dash before the suffix)
+                    targetName = StartingSuffixInTargetRegex.Replace(targetName, "").Trim();
+                }
 
                 int position = PositionHelper.StringToPosition(positionStr);
 
@@ -400,11 +489,11 @@ namespace Rotatonator
                 // Pass adjusted macroTime and rawLogTime (exact second from log) to OnHealCast
                 if (presumedStart.HasValue && macroTime == presumedStart.Value)
                 {
-                    rotationManager.OnHealCast(healerName, targetName, macroTime, rawLogTime);
+                    rotationManager.OnHealCastLine(healerName, targetName, macroTime, rawLogTime, isStartingLine);
                 }
                 else
                 {
-                    rotationManager.OnHealCast(healerName, targetName, null, rawLogTime);
+                    rotationManager.OnHealCastLine(healerName, targetName, null, rawLogTime, isStartingLine);
                 }
             }
         }

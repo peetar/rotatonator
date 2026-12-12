@@ -16,8 +16,76 @@ namespace Rotatonator
         private string? lastCaster;
         private DispatcherTimer? playerTurnTimer;
         private DateTime? nextExpectedCastTime; // Track when the next heal should happen
+        private string? playerTurnTriggeredBy;  // Healer whose cast started the pending player-turn timer
+
+        // "starting" pre-announcement handling. A CH line ending in "starting" is printed just
+        // before the cast begins and is counted as the cast immediately, timed from that line.
+        // Within StartingFollowUpWindow of it, the cast start is corrected by:
+        //   - "<Name> begins to cast a spell." for that healer: the true start (always wins)
+        //   - a plain CH line for that healer: the midpoint of the two lines (only if no
+        //     "begins to cast" was seen); the plain line is not counted as a second cast.
+        private static readonly TimeSpan StartingFollowUpWindow = TimeSpan.FromSeconds(2);
+        private readonly Dictionary<string, PendingStart> pendingStarts = new(StringComparer.OrdinalIgnoreCase);
+
+        private class PendingStart
+        {
+            public DateTime ReceivedAt;          // When the "starting" line was read
+            public DateTime StartLineCastTime;   // Cast-time estimate from the "starting" line
+            public bool HasTrueStart;            // A "begins to cast" line set the real start
+            public bool PlainLineSeen;           // Midpoint correction already applied
+            public bool Interrupted;             // Cast was interrupted: absorb follow-ups, no corrections
+        }
+
+        // CH casts in progress, keyed by healer: used to decide whether an interrupt
+        // message belongs to a CH that was announced on a CH chain line.
+        private static readonly TimeSpan CompleteHealCastTime = TimeSpan.FromSeconds(10);
+        private readonly Dictionary<string, ActiveCast> activeCasts = new(StringComparer.OrdinalIgnoreCase);
+
+        private class ActiveCast
+        {
+            public DateTime Start;
+            public bool Interrupted;
+        }
+
+        // "<Name> begins to cast a spell." from the healer who is next in the chain, waiting
+        // for a CH chain line to confirm it.
+        private static readonly TimeSpan ProvisionalConfirmWindow = TimeSpan.FromSeconds(2);
+        private readonly Dictionary<string, ProvisionalCast> provisionalCasts = new(StringComparer.OrdinalIgnoreCase);
+
+        // Last "begins to cast" per healer, and interrupts that arrived after it but before
+        // the healer's CH chain line (value: the "begins to cast" time they belong to).
+        private readonly Dictionary<string, DateTime> recentBegins = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DateTime> earlyInterrupts = new(StringComparer.OrdinalIgnoreCase);
+
+        private class ProvisionalCast
+        {
+            public DateTime BeginsAt;
+            public DispatcherTimer? ExpiryTimer;
+        }
+
+        // Recent counted CHs, in the order they were counted, for the time delta between CHs.
+        // Interrupted CHs never land, so they are skipped as the "previous" CH.
+        private static readonly TimeSpan MaxDeltaGap = TimeSpan.FromSeconds(30);
+        private const int MaxCastHistory = 20;
+        private readonly List<CastRecord> castHistory = new();
+
+        private class CastRecord
+        {
+            public string HealerName = "";
+            public DateTime Start;
+            public bool Interrupted;
+            public TimeSpan? Delta;
+        }
+
+        /// <summary>Raised when a counted CH's delta to the previous CH changes after the fact.</summary>
+        public event EventHandler<CastDeltaEventArgs>? CastDeltaUpdated;
+
+        public event EventHandler<ProvisionalCastEventArgs>? ProvisionalCastStarted;
+        public event EventHandler<ProvisionalCastEventArgs>? ProvisionalCastFailed;
 
         public event EventHandler<HealCastEventArgs>? HealCastDetected;
+        public event EventHandler<HealCastCorrectedEventArgs>? HealCastTimeCorrected;
+        public event EventHandler<PlayerTurnEventArgs>? PlayerTurnRescheduled;
         public event EventHandler<HealInterruptedEventArgs>? HealInterrupted;
         public event EventHandler<PlayerTurnEventArgs>? PlayerTurnStarting;
         public event EventHandler? PlayerTurnNow;
@@ -41,7 +109,319 @@ namespace Rotatonator
             {
                 playerTurnTimer?.Stop();
                 playerTurnTimer = null;
+                playerTurnTriggeredBy = null;
             });
+        }
+
+        /// <summary>
+        /// Entry point for a detected CH line. Handles "starting" pre-announcements and their
+        /// follow-up lines, then forwards to OnHealCast. All pending-start state is handled on
+        /// the UI thread so the commit timers and log lines never race.
+        /// </summary>
+        public void OnHealCastLine(string healerName, string targetName, DateTime? adjustedCastTime, DateTime? rawLogTime, bool isStarting)
+        {
+            var receivedAt = DateTime.Now;
+            var dispatcher = System.Windows.Application.Current?.Dispatcher;
+            if (dispatcher == null)
+            {
+                OnHealCast(healerName, targetName, adjustedCastTime ?? receivedAt, rawLogTime);
+                return;
+            }
+
+            dispatcher.Invoke(() => HandleHealCastLine(healerName, targetName, adjustedCastTime, rawLogTime, isStarting, receivedAt));
+        }
+
+        /// <summary>
+        /// Called for "&lt;Name&gt; begins to cast a spell." (or "You begin casting" for the player).
+        /// - If that healer has a recent "starting" line, this is the true start of that CH cast.
+        /// - Otherwise, if that healer is next in the chain, a provisional cast bar starts now.
+        ///   A CH chain line within ProvisionalConfirmWindow confirms it (timed from this line);
+        ///   if none arrives, the provisional cast fails and the overlay shows ERROR.
+        /// </summary>
+        public void OnHealerBeginsCasting(string healerName)
+        {
+            var receivedAt = DateTime.Now;
+            var dispatcher = System.Windows.Application.Current?.Dispatcher;
+            if (dispatcher == null) return;
+
+            dispatcher.Invoke(() =>
+            {
+                int index = Config.Healers.FindIndex(h => h.Equals(healerName, StringComparison.OrdinalIgnoreCase));
+                string name = index >= 0 ? Config.Healers[index] : healerName;
+
+                // Remember every "begins to cast", so an interrupt that comes before the CH line
+                // can still be tied to it. A new cast clears any interrupt held for an older one.
+                recentBegins[name] = receivedAt;
+                earlyInterrupts.Remove(name);
+
+                var pending = GetActivePendingStart(name, receivedAt);
+                if (pending != null)
+                {
+                    if (pending.HasTrueStart || pending.Interrupted) return;
+                    pending.HasTrueStart = true;
+                    CorrectCastStart(name, receivedAt);
+                    return;
+                }
+
+                if (!IsNextInChain(name) || provisionalCasts.ContainsKey(name))
+                    return;
+
+                var provisional = new ProvisionalCast { BeginsAt = receivedAt };
+                provisional.ExpiryTimer = new DispatcherTimer { Interval = ProvisionalConfirmWindow };
+                provisional.ExpiryTimer.Tick += (s, e) =>
+                {
+                    provisional.ExpiryTimer.Stop();
+                    if (!provisionalCasts.TryGetValue(name, out var current) || !ReferenceEquals(current, provisional))
+                        return;
+
+                    provisionalCasts.Remove(name);
+                    Console.WriteLine($"[RotationManager] No CH line from {name} within {ProvisionalConfirmWindow.TotalSeconds}s of 'begins to cast' - ERROR");
+                    ProvisionalCastFailed?.Invoke(this, new ProvisionalCastEventArgs { HealerName = name, CastTime = provisional.BeginsAt });
+                };
+                provisionalCasts[name] = provisional;
+                provisional.ExpiryTimer.Start();
+
+                Console.WriteLine($"[RotationManager] {name} (next in chain) began casting - provisional cast bar");
+                ProvisionalCastStarted?.Invoke(this, new ProvisionalCastEventArgs
+                {
+                    HealerName = name,
+                    CastTime = receivedAt,
+                    DeltaFromPrevious = ComputeDelta(receivedAt, castHistory.Count)
+                });
+            });
+        }
+
+        /// <summary>
+        /// Delta from the latest landing (non-interrupted) CH counted before history index
+        /// `beforeIndex` to `start`. Null if there is none, or it was more than MaxDeltaGap ago.
+        /// </summary>
+        private TimeSpan? ComputeDelta(DateTime start, int beforeIndex)
+        {
+            for (int j = Math.Min(beforeIndex, castHistory.Count) - 1; j >= 0; j--)
+            {
+                if (castHistory[j].Interrupted) continue;
+                var delta = start - castHistory[j].Start;
+                return delta <= MaxDeltaGap ? delta : null;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Recomputes deltas for history records from index `from` on, raising CastDeltaUpdated
+        /// for any that changed.
+        /// </summary>
+        private void RecomputeDeltasFrom(int from)
+        {
+            for (int i = Math.Max(0, from); i < castHistory.Count; i++)
+            {
+                var record = castHistory[i];
+                var delta = ComputeDelta(record.Start, i);
+                if (delta == record.Delta) continue;
+
+                record.Delta = delta;
+                CastDeltaUpdated?.Invoke(this, new CastDeltaEventArgs { HealerName = record.HealerName, Delta = delta });
+            }
+        }
+
+        /// <summary>
+        /// Finds the next gap between CH landings that is longer than the chain interval.
+        /// Landings are counted CHs (not interrupted) at start + CH cast time; the gap runs from
+        /// one landing to the next. If the next healer is overdue (no CH counted for longer than
+        /// the chain interval), the gap after the last scheduled landing is open-ended and still
+        /// growing: its size is the minimum it can be if the next CH started right now.
+        /// Returns null if there is no such gap, or the chain has been idle for 30+ seconds.
+        /// Call on the UI thread.
+        /// </summary>
+        private const double GapTolerance = 1.10; // A gap must be at least 110% of the chain interval
+
+        public NextGapInfo? GetNextLargeGap(DateTime now)
+        {
+            var landings = castHistory
+                .Where(r => !r.Interrupted)
+                .Select(r => r.Start + CompleteHealCastTime)
+                .OrderBy(t => t)
+                .ToList();
+            if (landings.Count == 0) return null;
+
+            // Gaps under 110% of the chain interval are normal timing jitter: ignore them
+            var threshold = TimeSpan.FromTicks((long)(Config.ChainInterval.Ticks * GapTolerance));
+
+            // Start from the most recent landing that has already happened (the gap may be in progress)
+            int first = landings.FindLastIndex(t => t <= now);
+            if (first < 0) first = 0;
+
+            for (int i = first; i < landings.Count - 1; i++)
+            {
+                var size = landings[i + 1] - landings[i];
+                if (landings[i + 1] > now && size >= threshold)
+                {
+                    var until = landings[i] - now;
+                    return new NextGapInfo
+                    {
+                        TimeUntilGap = until > TimeSpan.Zero ? until : TimeSpan.Zero,
+                        GapSize = size,
+                        IsOpenEnded = false
+                    };
+                }
+            }
+
+            // Open-ended gap after the last scheduled landing, if the next CH is overdue
+            var lastLanding = landings[^1];
+            if (now - lastLanding > MaxDeltaGap) return null; // Chain idle
+
+            var minimumSize = now + CompleteHealCastTime - lastLanding;
+            if (minimumSize >= threshold)
+            {
+                var until = lastLanding - now;
+                return new NextGapInfo
+                {
+                    TimeUntilGap = until > TimeSpan.Zero ? until : TimeSpan.Zero,
+                    GapSize = minimumSize,
+                    IsOpenEnded = true
+                };
+            }
+
+            return null;
+        }
+
+        private int FindLatestCastRecord(string healerName)
+        {
+            return castHistory.FindLastIndex(r => r.HealerName.Equals(healerName, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>
+        /// True if healerName is the healer right after the last CH caster in the chain.
+        /// There is no "next" healer before the first CH of the chain.
+        /// </summary>
+        private bool IsNextInChain(string healerName)
+        {
+            if (lastCaster == null || Config.Healers.Count == 0) return false;
+
+            int lastIndex = Config.Healers.FindIndex(h => h.Equals(lastCaster, StringComparison.OrdinalIgnoreCase));
+            if (lastIndex < 0) return false;
+
+            string next = Config.Healers[(lastIndex + 1) % Config.Healers.Count];
+            return next.Equals(healerName, StringComparison.OrdinalIgnoreCase) &&
+                   !next.Equals(lastCaster, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Returns the healer's "starting" record if it is still within the follow-up window;
+        /// drops it if it has expired.
+        /// </summary>
+        private PendingStart? GetActivePendingStart(string healerName, DateTime now)
+        {
+            if (!pendingStarts.TryGetValue(healerName, out var pending))
+                return null;
+
+            if (now - pending.ReceivedAt > StartingFollowUpWindow)
+            {
+                pendingStarts.Remove(healerName);
+                return null;
+            }
+            return pending;
+        }
+
+        private void HandleHealCastLine(string healerName, string targetName, DateTime? adjustedCastTime, DateTime? rawLogTime, bool isStarting, DateTime receivedAt)
+        {
+            var lineCastTime = adjustedCastTime ?? receivedAt;
+
+            // Confirms a provisional cast started by "begins to cast": count it, timed from that line
+            if (provisionalCasts.TryGetValue(healerName, out var provisional))
+            {
+                provisionalCasts.Remove(healerName);
+                provisional.ExpiryTimer?.Stop();
+
+                if (receivedAt - provisional.BeginsAt <= ProvisionalConfirmWindow)
+                {
+                    // Keep a record so a follow-up CH line for this cast isn't counted again,
+                    // and the "begins to cast" time isn't moved
+                    pendingStarts[healerName] = new PendingStart
+                    {
+                        ReceivedAt = receivedAt,
+                        StartLineCastTime = provisional.BeginsAt,
+                        HasTrueStart = true
+                    };
+                    OnHealCast(healerName, targetName, provisional.BeginsAt, rawLogTime);
+                    return;
+                }
+            }
+
+            if (isStarting)
+            {
+                // Count the cast now, timed from the "starting" line. A newer "starting" line
+                // for the same healer replaces any older record.
+                pendingStarts[healerName] = new PendingStart
+                {
+                    ReceivedAt = receivedAt,
+                    StartLineCastTime = lineCastTime
+                };
+                OnHealCast(healerName, targetName, lineCastTime, rawLogTime);
+                return;
+            }
+
+            var waiting = GetActivePendingStart(healerName, receivedAt);
+            if (waiting != null)
+            {
+                // Follow-up to a "starting" line: same cast, not a second one. The record is kept
+                // until the window ends so a later "begins to cast" line can still set the true start.
+                if (!waiting.HasTrueStart && !waiting.PlainLineSeen && !waiting.Interrupted)
+                {
+                    waiting.PlainLineSeen = true;
+                    var midpoint = waiting.StartLineCastTime +
+                                   TimeSpan.FromTicks((lineCastTime - waiting.StartLineCastTime).Ticks / 2);
+                    CorrectCastStart(healerName, midpoint);
+                }
+                return;
+            }
+
+            // Plain CH line with no recent "starting" line: a normal cast
+            OnHealCast(healerName, targetName, adjustedCastTime, rawLogTime);
+        }
+
+        /// <summary>
+        /// Moves the start time of a cast that was already announced, and re-times anything
+        /// derived from it (next expected cast, the player's turn timer, overlay cast bars).
+        /// </summary>
+        private void CorrectCastStart(string healerName, DateTime newCastTime)
+        {
+            Console.WriteLine($"[RotationManager] Correcting cast start for {healerName} to {newCastTime:HH:mm:ss.fff}");
+
+            if (lastCaster != null && lastCaster.Equals(healerName, StringComparison.OrdinalIgnoreCase))
+            {
+                lastCastTime = newCastTime;
+                nextExpectedCastTime = newCastTime + Config.ChainInterval;
+            }
+
+            if (activeCasts.TryGetValue(healerName, out var activeCast))
+                activeCast.Start = newCastTime;
+
+            int recordIndex = FindLatestCastRecord(healerName);
+            if (recordIndex >= 0)
+            {
+                castHistory[recordIndex].Start = newCastTime;
+                RecomputeDeltasFrom(recordIndex);
+            }
+
+            HealCastTimeCorrected?.Invoke(this, new HealCastCorrectedEventArgs
+            {
+                HealerName = healerName,
+                CastTime = newCastTime
+            });
+
+            if (playerTurnTimer != null && playerTurnTimer.IsEnabled &&
+                playerTurnTriggeredBy != null &&
+                playerTurnTriggeredBy.Equals(healerName, StringComparison.OrdinalIgnoreCase))
+            {
+                var remaining = newCastTime + Config.ChainInterval - DateTime.Now;
+                if (remaining < TimeSpan.Zero) remaining = TimeSpan.Zero;
+
+                playerTurnTimer.Stop();
+                playerTurnTimer.Interval = remaining > TimeSpan.FromMilliseconds(1) ? remaining : TimeSpan.FromMilliseconds(1);
+                playerTurnTimer.Start();
+
+                PlayerTurnRescheduled?.Invoke(this, new PlayerTurnEventArgs { TimeUntilCast = remaining });
+            }
         }
 
         public void OnChainImport(string chainData, int delay)
@@ -147,6 +527,12 @@ namespace Rotatonator
             // Update next expected cast time
             nextExpectedCastTime = castTime + Config.ChainInterval;
 
+            // Time since the previous landing CH started (= how far apart they land)
+            var deltaFromPrevious = ComputeDelta(castTime, castHistory.Count);
+            castHistory.Add(new CastRecord { HealerName = healerName, Start = castTime, Delta = deltaFromPrevious });
+            if (castHistory.Count > MaxCastHistory)
+                castHistory.RemoveAt(0);
+
             // Raise event for UI update
             HealCastDetected?.Invoke(this, new HealCastEventArgs
             {
@@ -158,11 +544,21 @@ namespace Rotatonator
                 ExpectedCastTime = expectedCastTime, // May be null for first cast
                 SkipDDRScoring = skipDDRScoring,
                 HealerScore = healerScore,
-                ScoredPoint = scoredPoint
+                ScoredPoint = scoredPoint,
+                DeltaFromPrevious = deltaFromPrevious
             });
 
             lastCastTime = castTime;
             lastCaster = healerName;
+            activeCasts[healerName] = new ActiveCast { Start = castTime };
+
+            // An interrupt that arrived between "begins to cast" and this CH line applies to this CH
+            if (earlyInterrupts.TryGetValue(healerName, out var interruptedBeginsAt))
+            {
+                earlyInterrupts.Remove(healerName);
+                if (DateTime.Now - interruptedBeginsAt <= ProvisionalConfirmWindow)
+                    ApplyInterrupt(healerName);
+            }
 
             // Calculate when player should cast next (only if player name is set)
             if (!string.IsNullOrWhiteSpace(Config.PlayerName))
@@ -171,23 +567,86 @@ namespace Rotatonator
             }
         }
 
+        /// <summary>
+        /// Called for "&lt;Name&gt;'s casting is interrupted!" or "Your spell is interrupted." (local player).
+        /// Only counts as an interrupted CH if that healer has a CH in progress that was started
+        /// by a CH chain line (within the CH cast time, and not already interrupted).
+        /// </summary>
         public void OnHealInterrupted(string healerName)
         {
             if (string.IsNullOrWhiteSpace(healerName)) return;
 
-            // Normalize to configured healer name casing if in chain
-            int index = Config.Healers.FindIndex(h =>
-                h.Equals(healerName, StringComparison.OrdinalIgnoreCase));
-            string normalizedName = index >= 0 ? Config.Healers[index] : healerName;
+            var receivedAt = DateTime.Now;
+            var dispatcher = System.Windows.Application.Current?.Dispatcher;
+            if (dispatcher == null) return;
 
+            dispatcher.Invoke(() =>
+            {
+                // Normalize to configured healer name casing if in chain
+                int index = Config.Healers.FindIndex(h =>
+                    h.Equals(healerName, StringComparison.OrdinalIgnoreCase));
+                string normalizedName = index >= 0 ? Config.Healers[index] : healerName;
+
+                if (activeCasts.TryGetValue(normalizedName, out var cast) && !cast.Interrupted &&
+                    receivedAt - cast.Start <= CompleteHealCastTime)
+                {
+                    ApplyInterrupt(normalizedName);
+                    return;
+                }
+
+                // The interrupt can arrive before the CH chain line: "begins to cast" -> interrupted
+                // -> CH line. Hold it, and apply it if a CH line for this healer is counted within
+                // ProvisionalConfirmWindow of the "begins to cast" line.
+                if (recentBegins.TryGetValue(normalizedName, out var beginsAt) &&
+                    receivedAt - beginsAt <= ProvisionalConfirmWindow)
+                {
+                    earlyInterrupts[normalizedName] = beginsAt;
+                    Console.WriteLine($"[RotationManager] Interrupt for {normalizedName} before its CH line - holding it");
+
+                    // Turn a provisional bar red right away
+                    if (provisionalCasts.ContainsKey(normalizedName))
+                        RaiseHealInterrupted(normalizedName);
+                    return;
+                }
+
+                Console.WriteLine($"[RotationManager] Ignoring interrupt for {normalizedName}: no CH in progress");
+            });
+        }
+
+        /// <summary>
+        /// Marks the healer's current CH as interrupted and notifies the UI.
+        /// </summary>
+        private void ApplyInterrupt(string healerName)
+        {
+            if (activeCasts.TryGetValue(healerName, out var cast))
+                cast.Interrupted = true;
+
+            // An interrupted CH never lands: later CHs measure from the one before it
+            int recordIndex = FindLatestCastRecord(healerName);
+            if (recordIndex >= 0 && !castHistory[recordIndex].Interrupted)
+            {
+                castHistory[recordIndex].Interrupted = true;
+                RecomputeDeltasFrom(recordIndex + 1);
+            }
+
+            // A "starting" line's follow-ups no longer adjust this cast
+            if (pendingStarts.TryGetValue(healerName, out var pending))
+                pending.Interrupted = true;
+
+            RaiseHealInterrupted(healerName);
+        }
+
+        private void RaiseHealInterrupted(string healerName)
+        {
+            int index = Config.Healers.FindIndex(h => h.Equals(healerName, StringComparison.OrdinalIgnoreCase));
             bool isPlayerCast = !string.IsNullOrWhiteSpace(Config.PlayerName) &&
-                                normalizedName.Equals(Config.PlayerName, StringComparison.OrdinalIgnoreCase);
+                                healerName.Equals(Config.PlayerName, StringComparison.OrdinalIgnoreCase);
 
-            Console.WriteLine($"[RotationManager] Heal interrupted for {normalizedName} (position {index + 1})");
+            Console.WriteLine($"[RotationManager] CH interrupted for {healerName} (position {index + 1})");
 
             HealInterrupted?.Invoke(this, new HealInterruptedEventArgs
             {
-                HealerName = normalizedName,
+                HealerName = healerName,
                 IsPlayerCast = isPlayerCast,
                 HealerPosition = index + 1
             });
@@ -209,15 +668,21 @@ namespace Rotatonator
 
             if (playerIsNext)
             {
-                // Player is next! Beep after the chain interval
-                var timeUntilPlayerTurn = Config.ChainInterval;
-                
+                // Player is next! Beep one chain interval after the previous healer's cast started
+                // (castTime can be slightly in the past, e.g. a committed "starting" line).
+                var timeUntilPlayerTurn = castTime + Config.ChainInterval - DateTime.Now;
+                if (timeUntilPlayerTurn < TimeSpan.FromMilliseconds(1))
+                    timeUntilPlayerTurn = TimeSpan.FromMilliseconds(1);
+                if (timeUntilPlayerTurn > Config.ChainInterval)
+                    timeUntilPlayerTurn = Config.ChainInterval;
+                playerTurnTriggeredBy = currentCaster;
+
                 Console.WriteLine($"[RotationManager] YOU'RE NEXT! Time until your cast: {timeUntilPlayerTurn.TotalSeconds:F1}s");
-                
+
                 // Show "YOU'RE NEXT" warning immediately
                 PlayerTurnStarting?.Invoke(this, new PlayerTurnEventArgs
                 {
-                    TimeUntilCast = Config.ChainInterval
+                    TimeUntilCast = timeUntilPlayerTurn
                 });
                 
                 Console.WriteLine($"[RotationManager] Starting timer for {timeUntilPlayerTurn.TotalSeconds}s");
@@ -305,6 +770,33 @@ namespace Rotatonator
         public bool SkipDDRScoring { get; set; } // Skip DDR scoring if heal is out of normal chain timing
         public int HealerScore { get; set; }
         public bool ScoredPoint { get; set; }
+        public TimeSpan? DeltaFromPrevious { get; set; } // Time since the previous landing CH started; null if none within 30s
+    }
+
+    public class HealCastCorrectedEventArgs : EventArgs
+    {
+        public string HealerName { get; set; } = "";
+        public DateTime CastTime { get; set; } // Corrected cast start time
+    }
+
+    public class ProvisionalCastEventArgs : EventArgs
+    {
+        public string HealerName { get; set; } = "";
+        public DateTime CastTime { get; set; } // When "begins to cast" was seen
+        public TimeSpan? DeltaFromPrevious { get; set; }
+    }
+
+    public class NextGapInfo
+    {
+        public TimeSpan TimeUntilGap { get; set; } // Zero if the gap has already started
+        public TimeSpan GapSize { get; set; }
+        public bool IsOpenEnded { get; set; }      // Next CH overdue: size is a minimum and still growing
+    }
+
+    public class CastDeltaEventArgs : EventArgs
+    {
+        public string HealerName { get; set; } = "";
+        public TimeSpan? Delta { get; set; } // Null: no previous CH within range
     }
 
     public class HealInterruptedEventArgs : EventArgs

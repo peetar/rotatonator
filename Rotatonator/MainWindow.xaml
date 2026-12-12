@@ -1,7 +1,7 @@
 <Window x:Class="Rotatonator.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Rotatonator v1.6.2 - EQ Complete Heal Chain Manager" 
+        Title="Rotatonator v1.7 - EQ Complete Heal Chain Manager" 
         Height="710" Width="650"
         ResizeMode="CanResize"
         WindowStartupLocation="CenterScreen"

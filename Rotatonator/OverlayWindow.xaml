@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Rotatonator Overlay" 
         Height="100" Width="350"
-        MinHeight="60" MaxHeight="600"
+        MinHeight="60"
         SizeToContent="Height"
         WindowStyle="None"
         AllowsTransparency="True"
@@ -39,15 +39,26 @@
                        Foreground="#FF4444"
                        HorizontalAlignment="Center"
                        Margin="0,0,0,8"
-                       Visibility="Collapsed"/>
-            
+                       Visibility="Hidden"/>
+
+            <!-- Next gap between CH landings longer than the chain interval:
+                 time until it starts, and its size. Always present so the layout never shifts. -->
+            <TextBlock Grid.Row="2"
+                       x:Name="NextGapTextBlock"
+                       Text=" "
+                       FontSize="13"
+                       FontWeight="Bold"
+                       Foreground="#888888"
+                       HorizontalAlignment="Center"
+                       Margin="0,0,0,6"/>
+
             <!-- Active Heals List -->
-            <ItemsControl Grid.Row="2" x:Name="ActiveHealsItemsControl">
+            <ItemsControl Grid.Row="3" x:Name="ActiveHealsItemsControl">
                 <ItemsControl.ItemTemplate>
                     <DataTemplate>
                         <Border Background="{Binding CardBackground}" 
                                 BorderBrush="{Binding CardBorderBrush}"
-                                BorderThickness="{Binding CardBorderThickness}"
+                                BorderThickness="1.5"
                                 CornerRadius="5" 
                                 Padding="8" 
                                 Margin="0,3">
@@ -63,8 +74,9 @@
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
                                     
-                                    <TextBlock Text="{Binding DisplayName}" 
-                                               FontSize="13" 
+                                    <TextBlock Text="{Binding DisplayName}"
+                                               TextTrimming="CharacterEllipsis"
+                                               FontSize="13"
                                                FontWeight="Bold"
                                                Foreground="{Binding TextColor}"/>
                                     
@@ -75,14 +87,30 @@
                                                Foreground="{Binding TextColor}"/>
                                 </Grid>
                                 
-                                <ProgressBar Grid.Row="1"
-                                             Height="12"
-                                             Margin="0,4,0,0"
-                                             Minimum="0"
-                                             Maximum="{Binding TotalTime}"
-                                             Value="{Binding ProgressValue}"
-                                             Foreground="{Binding BarColor}"
-                                             Background="#444444"/>
+                                <Grid Grid.Row="1" Margin="0,4,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <!-- Fixed width so every bar is the same length -->
+                                        <ColumnDefinition Width="56"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <ProgressBar Grid.Column="0"
+                                                 Height="12"
+                                                 Minimum="0"
+                                                 Maximum="{Binding TotalTime}"
+                                                 Value="{Binding ProgressValue}"
+                                                 Foreground="{Binding BarColor}"
+                                                 Background="#444444"/>
+
+                                    <!-- Time since the previous CH: how far apart they land -->
+                                    <TextBlock Grid.Column="1"
+                                               Text="{Binding DeltaText}"
+                                               FontSize="11"
+                                               FontWeight="Bold"
+                                               Foreground="{Binding TextColor}"
+                                               HorizontalAlignment="Right"
+                                               VerticalAlignment="Center"/>
+                                </Grid>
                             </Grid>
                         </Border>
                     </DataTemplate>
