@@ -17,6 +17,8 @@ namespace Rotatonator
         private DispatcherTimer? playerTurnTimer;
         private DateTime? nextExpectedCastTime; // Track when the next heal should happen
         private string? playerTurnTriggeredBy;  // Healer whose cast started the pending player-turn timer
+        private int playerTurnStepsAway = 1;    // Places between that healer and the player (1 or 2)
+        private DateTime? playerTurnDeadline;   // When the player should cast; null when no turn is pending
 
         // "starting" pre-announcement handling. A CH line ending in "starting" is printed just
         // before the cast begins and is counted as the cast immediately, timed from that line.
@@ -110,6 +112,7 @@ namespace Rotatonator
                 playerTurnTimer?.Stop();
                 playerTurnTimer = null;
                 playerTurnTriggeredBy = null;
+                playerTurnDeadline = null;
             });
         }
 
@@ -413,8 +416,10 @@ namespace Rotatonator
                 playerTurnTriggeredBy != null &&
                 playerTurnTriggeredBy.Equals(healerName, StringComparison.OrdinalIgnoreCase))
             {
-                var remaining = newCastTime + Config.ChainInterval - DateTime.Now;
+                // The countdown is timed from this cast: 1 or 2 intervals after its start
+                var remaining = newCastTime + TimeSpan.FromTicks(Config.ChainInterval.Ticks * playerTurnStepsAway) - DateTime.Now;
                 if (remaining < TimeSpan.Zero) remaining = TimeSpan.Zero;
+                playerTurnDeadline = DateTime.Now + remaining;
 
                 playerTurnTimer.Stop();
                 playerTurnTimer.Interval = remaining > TimeSpan.FromMilliseconds(1) ? remaining : TimeSpan.FromMilliseconds(1);
@@ -424,7 +429,7 @@ namespace Rotatonator
             }
         }
 
-        public void OnChainImport(string chainData, int delay)
+        public void OnChainImport(string chainData, double delay)
         {
             try
             {
@@ -447,7 +452,7 @@ namespace Rotatonator
                 {
                     // Update config
                     Config.Healers = healers;
-                    Config.ChainInterval = TimeSpan.FromSeconds(delay);
+                    Config.ChainInterval = TimeSpan.FromSeconds(Math.Round(delay, 1));
                     
                     // Notify that chain was imported
                     ChainImported?.Invoke(this, new ChainImportEventArgs
@@ -463,12 +468,12 @@ namespace Rotatonator
             }
         }
 
-        public void OnDelayOnlyImport(int delay)
+        public void OnDelayOnlyImport(double delay)
         {
             try
             {
                 // Update only the chain interval, keep the existing healers
-                Config.ChainInterval = TimeSpan.FromSeconds(delay);
+                Config.ChainInterval = TimeSpan.FromSeconds(Math.Round(delay, 1));
                 
                 // Notify that delay was imported
                 ChainImported?.Invoke(this, new ChainImportEventArgs
@@ -499,8 +504,7 @@ namespace Rotatonator
             int healerScore = 0;
             if (healerPosition > 0 && healerPosition <= Config.Healers.Count)
             {
-                int delaySeconds = (int)Math.Round(Config.ChainInterval.TotalSeconds);
-                scoredPoint = ScoreTracker.RecordCast(healerName, macroLogSecond, delaySeconds, lastMacroLogTime);
+                scoredPoint = ScoreTracker.RecordCast(healerName, macroLogSecond, Config.ChainInterval.TotalSeconds, lastMacroLogTime);
                 healerScore = ScoreTracker.GetScore(healerName);
                 lastMacroLogTime = macroLogSecond;
             }
@@ -652,60 +656,94 @@ namespace Rotatonator
             });
         }
 
+        /// <summary>
+        /// Times the player's turn. The countdown starts on the CH two places before the player
+        /// (the "previous previous" CH, deadline = its start + 2 intervals), so a 2 s chain gives
+        /// about 4 s of countdown. When the CH directly before the player comes in, the deadline
+        /// is corrected to that CH's start + 1 interval, earlier or later as needed. With only
+        /// 2 healers in the chain, the countdown starts on the previous CH.
+        /// </summary>
         private void CalculatePlayerTurn(string currentCaster, DateTime castTime)
         {
-            var currentIndex = Config.Healers.FindIndex(h => 
+            int count = Config.Healers.Count;
+            var currentIndex = Config.Healers.FindIndex(h =>
                 h.Equals(currentCaster, StringComparison.OrdinalIgnoreCase));
-            
-            if (currentIndex < 0) return;
+
+            if (currentIndex < 0 || count == 0) return;
 
             var playerIndex = GetPlayerPosition();
             if (playerIndex < 0) return;
 
-            // Check if the healer who just cast is directly before the player in rotation
-            int nextIndex = (currentIndex + 1) % Config.Healers.Count;
-            bool playerIsNext = nextIndex == playerIndex;
-
-            if (playerIsNext)
+            // The player's own CH ends this turn's countdown
+            if (currentIndex == playerIndex)
             {
-                // Player is next! Beep one chain interval after the previous healer's cast started
-                // (castTime can be slightly in the past, e.g. a committed "starting" line).
-                var timeUntilPlayerTurn = castTime + Config.ChainInterval - DateTime.Now;
-                if (timeUntilPlayerTurn < TimeSpan.FromMilliseconds(1))
-                    timeUntilPlayerTurn = TimeSpan.FromMilliseconds(1);
-                if (timeUntilPlayerTurn > Config.ChainInterval)
-                    timeUntilPlayerTurn = Config.ChainInterval;
-                playerTurnTriggeredBy = currentCaster;
-
-                Console.WriteLine($"[RotationManager] YOU'RE NEXT! Time until your cast: {timeUntilPlayerTurn.TotalSeconds:F1}s");
-
-                // Show "YOU'RE NEXT" warning immediately
-                PlayerTurnStarting?.Invoke(this, new PlayerTurnEventArgs
-                {
-                    TimeUntilCast = timeUntilPlayerTurn
-                });
-                
-                Console.WriteLine($"[RotationManager] Starting timer for {timeUntilPlayerTurn.TotalSeconds}s");
-                
-                // Ensure timer is created on the UI thread
-                System.Windows.Application.Current.Dispatcher.Invoke(() =>
-                {
-                    playerTurnTimer?.Stop();
-                    playerTurnTimer = new DispatcherTimer
-                    {
-                        Interval = timeUntilPlayerTurn
-                    };
-                    playerTurnTimer.Tick += (s, e) =>
-                    {
-                        playerTurnTimer.Stop();
-                        Console.WriteLine("[RotationManager] Timer fired! Your turn to cast now!");
-                        OnPlayerTurn();
-                    };
-                    Console.WriteLine("[RotationManager] Timer created and starting...");
-                    playerTurnTimer.Start();
-                    Console.WriteLine($"[RotationManager] Timer started. IsEnabled: {playerTurnTimer.IsEnabled}");
-                });
+                playerTurnTimer?.Stop();
+                playerTurnTriggeredBy = null;
+                playerTurnDeadline = null;
+                return;
             }
+
+            // How many places after the caster the player is
+            int stepsToPlayer = (playerIndex - currentIndex + count) % count;
+            if (stepsToPlayer != 1 && stepsToPlayer != 2) return;
+
+            // A countdown already running for this turn is corrected rather than restarted
+            // (also when "CAST NOW" already fired early: the previous CH came in late)
+            bool countdownRunning = playerTurnDeadline.HasValue &&
+                                    DateTime.Now < playerTurnDeadline.Value + Config.ChainInterval;
+            bool isCorrection = stepsToPlayer == 1 && countdownRunning;
+
+            SchedulePlayerTurn(currentCaster, castTime, stepsToPlayer, isCorrection);
+        }
+
+        /// <summary>
+        /// (Re)starts the player-turn timer for castTime + stepsToPlayer chain intervals, and
+        /// raises PlayerTurnStarting (new countdown) or PlayerTurnRescheduled (corrected countdown).
+        /// </summary>
+        private void SchedulePlayerTurn(string triggeredBy, DateTime castTime, int stepsToPlayer, bool isCorrection)
+        {
+            var span = TimeSpan.FromTicks(Config.ChainInterval.Ticks * stepsToPlayer);
+
+            // castTime can be slightly in the past (e.g. a "starting" line, or a corrected start)
+            var timeUntilPlayerTurn = castTime + span - DateTime.Now;
+            if (timeUntilPlayerTurn < TimeSpan.FromMilliseconds(1))
+                timeUntilPlayerTurn = TimeSpan.FromMilliseconds(1);
+            if (timeUntilPlayerTurn > span)
+                timeUntilPlayerTurn = span;
+
+            playerTurnTriggeredBy = triggeredBy;
+            playerTurnStepsAway = stepsToPlayer;
+            playerTurnDeadline = DateTime.Now + timeUntilPlayerTurn;
+
+            Console.WriteLine($"[RotationManager] Player turn {(isCorrection ? "corrected" : "countdown")} " +
+                              $"({stepsToPlayer} CH(s) ahead, from {triggeredBy}): {timeUntilPlayerTurn.TotalSeconds:F1}s");
+
+            var args = new PlayerTurnEventArgs
+            {
+                TimeUntilCast = timeUntilPlayerTurn,
+                PlayerIsNowNext = stepsToPlayer == 1
+            };
+            if (isCorrection)
+                PlayerTurnRescheduled?.Invoke(this, args);
+            else
+                PlayerTurnStarting?.Invoke(this, args);
+
+            // Ensure timer is created on the UI thread
+            System.Windows.Application.Current.Dispatcher.Invoke(() =>
+            {
+                playerTurnTimer?.Stop();
+                playerTurnTimer = new DispatcherTimer
+                {
+                    Interval = timeUntilPlayerTurn
+                };
+                playerTurnTimer.Tick += (s, e) =>
+                {
+                    playerTurnTimer.Stop();
+                    Console.WriteLine("[RotationManager] Timer fired! Your turn to cast now!");
+                    OnPlayerTurn();
+                };
+                playerTurnTimer.Start();
+            });
         }
 
         private void OnPlayerTurn()
@@ -809,11 +847,17 @@ namespace Rotatonator
     public class PlayerTurnEventArgs : EventArgs
     {
         public TimeSpan TimeUntilCast { get; set; }
+
+        /// <summary>
+        /// True when the CH directly before the player just came in, i.e. the player is now
+        /// actually next. This is when the "you're next" voice alert plays.
+        /// </summary>
+        public bool PlayerIsNowNext { get; set; }
     }
 
     public class ChainImportEventArgs : EventArgs
     {
         public List<string> Healers { get; set; } = new();
-        public int Delay { get; set; }
+        public double Delay { get; set; } // Seconds, in tenths
     }
 }

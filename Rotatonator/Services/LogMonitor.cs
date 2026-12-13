@@ -82,10 +82,11 @@ namespace Rotatonator
             chainMessageRegex = new Regex(pattern, RegexOptions.Compiled | RegexOptions.IgnoreCase);
             
             // Build regex for detecting chain import messages
-            // Pattern: Rotatonator set_chain: 111 Name1, 222 Name2, set_delay: 3
-            // Also matches delay-only format: Rotatonator set_delay: 3
+            // Pattern: Rotatonator set_chain: 111 Name1, 222 Name2, set_delay: 4.5 seconds.
+            // Also matches delay-only format: Rotatonator set_delay: 4.5 seconds.
+            // The unit is optional and may be "seconds.", "seconds" or "second" (or absent: "set_delay: 3")
             chainImportRegex = new Regex(
-                @"Rotatonator\s+(?:set_chain:\s*(.+?)\s*,\s*)?set_delay:\s*(\d+)",
+                @"Rotatonator\s+(?:set_chain:\s*(.+?)\s*,\s*)?set_delay:\s*(\d+(?:\.\d+)?)(?:\s*seconds?\.?)?",
                 RegexOptions.Compiled | RegexOptions.IgnoreCase
             );
 
@@ -343,8 +344,12 @@ namespace Rotatonator
                     string? chainData = importMatch.Groups[1].Success ? importMatch.Groups[1].Value : null;
                     string delayStr = importMatch.Groups[2].Value;
                     
-                    if (int.TryParse(delayStr, out int delay))
+                    // set_delay accepts tenths ("3" or "4.5")
+                    if (double.TryParse(delayStr, System.Globalization.NumberStyles.Float,
+                                        System.Globalization.CultureInfo.InvariantCulture, out double parsedDelay) &&
+                        parsedDelay > 0)
                     {
+                        double delay = Math.Round(parsedDelay, 1);
                         if (!string.IsNullOrEmpty(chainData))
                         {
                             // Full chain import with both chain and delay

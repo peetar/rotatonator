@@ -88,13 +88,16 @@ namespace Rotatonator
         }
 
         /// <summary>
-        /// Records a CH macro cast and awards 1 point if the log timestamp second is
+        /// Records a CH macro cast and awards 1 point if the log timestamp second is on time:
         /// exactly <paramref name="chainDelaySeconds"/> after <paramref name="previousLogTimestamp"/>.
+        /// Log timestamps only have whole seconds, so for an interval in tenths (e.g. 4.5 s) a
+        /// gap of either whole second around it (4 or 5) counts as on time; for a whole-number
+        /// interval only the exact second counts.
         /// </summary>
         public bool RecordCast(
             string healerName,
             DateTime logTimestamp,
-            int chainDelaySeconds,
+            double chainDelaySeconds,
             DateTime? previousLogTimestamp)
         {
             if (string.IsNullOrWhiteSpace(healerName))
@@ -127,7 +130,8 @@ namespace Rotatonator
                 var prevWholeSec = TruncateToSecond(previousLogTimestamp.Value);
                 long diffSeconds = (long)Math.Round((currentWholeSec - prevWholeSec).TotalSeconds);
 
-                if (diffSeconds == chainDelaySeconds)
+                // Within (not equal to) 1 whole second of the interval: 4.0 -> {4}; 4.5 -> {4, 5}
+                if (Math.Abs(diffSeconds - chainDelaySeconds) < 0.999)
                 {
                     entry.Points++;
                     awardedPoint = true;

@@ -16,7 +16,7 @@ namespace Rotatonator
         private RotationManager? rotationManager;
         private Point overlayPosition = new Point(100, 100);
         private AudioAlertConfig audioAlertConfig = new AudioAlertConfig();
-        private int currentChainInterval = 6;
+        private double currentChainInterval = 6.0; // Seconds, in tenths
         private System.Windows.Threading.DispatcherTimer? autoDetectTimer;
         private readonly CloudSyncService cloudSyncService = new CloudSyncService();
         private readonly DiscordWebhookService discordWebhookService = new DiscordWebhookService();
@@ -169,7 +169,9 @@ namespace Rotatonator
                 ChainHealersTextBox.Text = settings.ChainHealers;
             
             ChainPrefixTextBox.Text = settings.ChainPrefix;
-            currentChainInterval = (int)settings.ChainInterval;
+            currentChainInterval = settings.ChainInterval > 0
+                ? RoundToTenth(Math.Clamp(settings.ChainInterval, MinChainInterval, MaxChainInterval))
+                : 6.0;
             UpdateChainIntervalDisplay();
             VisualAlertsCheckBox.IsChecked = settings.EnableVisualAlerts;
             AudioBeepCheckBox.IsChecked = settings.EnableAudioBeep;
@@ -410,32 +412,74 @@ namespace Rotatonator
             }
         }
 
+        private const double MinChainInterval = 1.0;
+        private const double MaxChainInterval = 10.0;
+        private const double ChainIntervalStep = 0.1;
+
+        /// <summary>Rounds a chain interval to tenths of a second.</summary>
+        private static double RoundToTenth(double seconds) => Math.Round(seconds * 10, MidpointRounding.AwayFromZero) / 10;
+
+        /// <summary>Formats a chain interval with one decimal, always using '.' (also used in set_delay exports).</summary>
+        private static string FormatInterval(double seconds) =>
+            RoundToTenth(seconds).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+
         private void UpdateChainIntervalDisplay()
         {
             if (ChainIntervalLabel != null)
             {
-                ChainIntervalLabel.Text = $"{currentChainInterval}s";
+                ChainIntervalLabel.Text = FormatInterval(currentChainInterval);
             }
+        }
+
+        private void SetChainInterval(double seconds)
+        {
+            double value = RoundToTenth(Math.Clamp(seconds, MinChainInterval, MaxChainInterval));
+            bool changed = Math.Abs(value - currentChainInterval) > 0.001;
+            currentChainInterval = value;
+            UpdateChainIntervalDisplay();
+            if (changed)
+                ExportDelayOnly();
         }
 
         private void DecreaseDelayButton_Click(object sender, RoutedEventArgs e)
         {
-            if (currentChainInterval > 1)
-            {
-                currentChainInterval--;
-                UpdateChainIntervalDisplay();
-                ExportDelayOnly();
-            }
+            SetChainInterval(currentChainInterval - ChainIntervalStep);
         }
 
         private void IncreaseDelayButton_Click(object sender, RoutedEventArgs e)
         {
-            if (currentChainInterval < 10)
+            SetChainInterval(currentChainInterval + ChainIntervalStep);
+        }
+
+        /// <summary>
+        /// Applies a typed interval (e.g. "4.5" or "4,5"); an invalid entry reverts to the current value.
+        /// </summary>
+        private void ApplyTypedChainInterval()
+        {
+            string text = (ChainIntervalLabel.Text ?? "").Trim().TrimEnd('s', 'S').Trim().Replace(',', '.');
+            if (double.TryParse(text, System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture, out double typed) && typed > 0)
             {
-                currentChainInterval++;
-                UpdateChainIntervalDisplay();
-                ExportDelayOnly();
+                SetChainInterval(typed);
             }
+            else
+            {
+                UpdateChainIntervalDisplay();
+            }
+        }
+
+        private void ChainIntervalLabel_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            if (e.Key == System.Windows.Input.Key.Enter)
+            {
+                ApplyTypedChainInterval();
+                e.Handled = true;
+            }
+        }
+
+        private void ChainIntervalLabel_LostFocus(object sender, RoutedEventArgs e)
+        {
+            ApplyTypedChainInterval();
         }
 
         private void CopyToClipboardWithFeedback(string textToCopy, string label)
@@ -480,8 +524,8 @@ namespace Rotatonator
         {
             try
             {
-                int delay = currentChainInterval;
-                string exportText = $"/rs Rotatonator set_delay: {delay}";
+                string delay = FormatInterval(currentChainInterval);
+                string exportText = $"/rs Rotatonator set_delay: {delay} seconds.";
                 CopyToClipboardWithFeedback(exportText, $"Delay ({delay}s)");
             }
             catch
@@ -514,8 +558,8 @@ namespace Rotatonator
                     chainParts.Append($"{position} {healers[i]}");
                 }
 
-                int delay = (int)currentChainInterval;
-                string exportText = $"/rs Rotatonator set_chain: {chainParts}, set_delay: {delay}";
+                double delay = RoundToTenth(currentChainInterval);
+                string exportText = $"/rs Rotatonator set_chain: {chainParts}, set_delay: {FormatInterval(delay)} seconds.";
 
                 CopyToClipboardWithFeedback(exportText, "Chain configuration");
 
@@ -946,7 +990,7 @@ namespace Rotatonator
                 // Play chain updated sound notification
                 SoundService.PlayChainUpdatedSound();
                 
-                StatusTextBlock.Text = $"Chain imported! {e.Healers.Count} healers, {e.Delay}s interval. Monitoring restarted.";
+                StatusTextBlock.Text = $"Chain imported! {e.Healers.Count} healers, {FormatInterval(e.Delay)}s interval. Monitoring restarted.";
                 StatusTextBlock.Foreground = System.Windows.Media.Brushes.LimeGreen;
                 
                 // Update overlay if it exists
@@ -976,7 +1020,7 @@ namespace Rotatonator
                 // Play chain updated sound notification
                 SoundService.PlayChainUpdatedSound();
                 
-                StatusTextBlock.Text = $"Cloud chain update received! {e.Healers.Count} healers, {e.Delay}s interval.";
+                StatusTextBlock.Text = $"Cloud chain update received! {e.Healers.Count} healers, {FormatInterval(e.Delay)}s interval.";
                 StatusTextBlock.Foreground = System.Windows.Media.Brushes.DeepSkyBlue;
                 
                 // Update overlay if it exists

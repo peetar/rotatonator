@@ -27,7 +27,6 @@ namespace Rotatonator
         private readonly DispatcherTimer updateTimer;
         private readonly ObservableCollection<HealTimerViewModel> activeHeals;
         private IntPtr hwnd;
-        private DispatcherTimer? warningFlashTimer;
         private DispatcherTimer? castNowResetTimer;
         private DateTime lastHealTime = DateTime.MinValue;
         private DateTime? playerTurnDeadline;
@@ -92,7 +91,26 @@ namespace Rotatonator
         {
             var config = rotationManager.Config;
             int position = rotationManager.GetPlayerPosition() + 1;
-            ChainInfoTextBlock.Text = $"Chain: {config.Healers.Count} healers | Your position: {position} | Interval: {config.ChainInterval.TotalSeconds}s";
+
+            // Built from runs so "Your position" can be highlighted on its own
+            var inlines = ChainInfoTextBlock.Inlines;
+            inlines.Clear();
+            inlines.Add(new System.Windows.Documents.Run($"Chain: {config.Healers.Count} healers | "));
+            if (position > 0)
+            {
+                inlines.Add(new System.Windows.Documents.Run($"Your position: {position}"));
+            }
+            else
+            {
+                // Player name not found in the chain list: make it impossible to miss
+                inlines.Add(new System.Windows.Documents.Run("Your position: 0")
+                {
+                    FontWeight = FontWeights.Bold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(255, 68, 68))
+                });
+            }
+            inlines.Add(new System.Windows.Documents.Run($" | Interval: {config.ChainInterval.TotalSeconds:F1}s"));
+
             RebuildChainSlots();
         }
 
@@ -152,7 +170,6 @@ namespace Rotatonator
         {
             Dispatcher.Invoke(() =>
             {
-                warningFlashTimer?.Stop();
                 castNowResetTimer?.Stop();
                 playerTurnDeadline = null;
                 OverlayBorder.Background = new SolidColorBrush(Color.FromArgb(204, 0, 0, 0));
@@ -171,13 +188,12 @@ namespace Rotatonator
                 if (Visibility != Visibility.Visible && !rotationManager.Config.EnableDDRMode)
                     Visibility = Visibility.Visible;
                 
-                // Only stop warning flash timer if this is a valid in-chain heal
-                // Don't stop it for out-of-chain heals (position 0 or negative = invalid)
-                if (e.HealerPosition > 0 && e.HealerPosition <= rotationManager.Config.Healers.Count)
+                // The player's own CH clears "CAST NOW". Other CHs leave the countdown / CAST NOW
+                // alone: it now starts two CHs ahead, so other healers cast while it runs.
+                if (e.IsPlayerCast)
                 {
-                    warningFlashTimer?.Stop();
                     castNowResetTimer?.Stop();
-                    OverlayBorder.Background = new SolidColorBrush(Color.FromArgb(204, 0, 0, 0));
+                    OverlayBorder.Background = NormalOverlayBackground;
                 }
                 
                 // Play beep if enabled
@@ -351,12 +367,42 @@ namespace Rotatonator
             });
         }
 
+        private static readonly Brush CountdownBrush = new SolidColorBrush(Color.FromRgb(255, 68, 68)); // Red
+        private static readonly Brush CastNowBrush = new SolidColorBrush(Color.FromRgb(76, 255, 80));  // Green
+        private static readonly Brush NormalOverlayBackground = new SolidColorBrush(Color.FromArgb(204, 0, 0, 0));
+        private static readonly Brush CastNowOverlayBackground = new SolidColorBrush(Color.FromArgb(204, 0, 90, 20));
+
+        /// <summary>Shows the "YOU'RE NEXT!" countdown (steady red, no flashing).</summary>
+        private void ShowPlayerCountdown(TimeSpan timeUntilCast)
+        {
+            castNowResetTimer?.Stop();
+            playerTurnDeadline = DateTime.Now + timeUntilCast;
+            NextWarningTextBlock.Foreground = CountdownBrush;
+            NextWarningTextBlock.Text = $"YOU'RE NEXT! ({FormatTenths(timeUntilCast)})";
+            NextWarningTextBlock.Visibility = Visibility.Visible;
+            OverlayBorder.Background = NormalOverlayBackground;
+        }
+
+        /// <summary>
+        /// The CH just before the player came in: move the countdown to the corrected time,
+        /// earlier or later. If "CAST NOW" already showed (that CH was late), go back to counting down.
+        /// </summary>
         private void OnPlayerTurnRescheduled(object? sender, PlayerTurnEventArgs e)
         {
             Dispatcher.Invoke(() =>
             {
                 if (playerTurnDeadline.HasValue)
+                {
                     playerTurnDeadline = DateTime.Now + e.TimeUntilCast;
+                }
+                else if (NextWarningTextBlock.Visibility == Visibility.Visible)
+                {
+                    ShowPlayerCountdown(e.TimeUntilCast);
+                }
+
+                // The CH before the player came in: now the player really is next
+                if (e.PlayerIsNowNext)
+                    AnnounceYoureNext();
             });
         }
 
@@ -384,55 +430,34 @@ namespace Rotatonator
         {
             Dispatcher.Invoke(() =>
             {
-                playerTurnDeadline = DateTime.Now + e.TimeUntilCast;
-                NextWarningTextBlock.Text = $"YOU'RE NEXT! ({FormatTenths(e.TimeUntilCast)})";
-                NextWarningTextBlock.Visibility = Visibility.Visible;
-                
-                // TTS announcement for "you're next"
-                var audioConfig = rotationManager.Config.AudioAlerts;
-                if (audioConfig?.AnnounceYoureNext == true)
-                {
-                    ttsService.AnnounceYoureNext();
-                }
-                
-                if (!rotationManager.Config.EnableVisualAlerts)
-                    return;
-                
-                // Start progressive flashing that gets faster as time approaches
-                DateTime startTime = DateTime.Now;
-                var originalBrush = OverlayBorder.Background;
-                var whiteBrush = new SolidColorBrush(Color.FromArgb(204, 255, 255, 255));
-                bool isWhite = false;
-                
-                warningFlashTimer?.Stop();
-                warningFlashTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1000) };
-                warningFlashTimer.Tick += (s, args) =>
-                {
-                    var elapsed = DateTime.Now - startTime;
-                    var remaining = e.TimeUntilCast - elapsed;
+                // Steady countdown in tenths; no flashing
+                ShowPlayerCountdown(e.TimeUntilCast);
 
-                    // Flash white, getting faster as we approach 0
-                    // Start at 1000ms, speed up to 100ms
-                    double progress = Math.Min(1.0, Math.Max(0, 1.0 - (remaining.TotalSeconds / e.TimeUntilCast.TotalSeconds)));
-                    int newInterval = (int)(1000 - (progress * 900)); // 1000ms -> 100ms
-                    warningFlashTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(newInterval, 100));
-                    
-                    isWhite = !isWhite;
-                    OverlayBorder.Background = isWhite ? whiteBrush : originalBrush;
-                };
-                warningFlashTimer.Start();
+                // Countdowns usually start two CHs ahead: the voice alert waits until the
+                // player is actually next (the CH directly before the player came in)
+                if (e.PlayerIsNowNext)
+                    AnnounceYoureNext();
             });
+        }
+
+        private void AnnounceYoureNext()
+        {
+            var audioConfig = rotationManager.Config.AudioAlerts;
+            if (audioConfig?.AnnounceYoureNext == true)
+            {
+                ttsService.AnnounceYoureNext();
+            }
         }
         private void OnPlayerTurnNow(object? sender, EventArgs e)
         {
             Dispatcher.Invoke(() =>
             {
-                // Stop the flashing timer and the countdown
-                warningFlashTimer?.Stop();
+                // Stop the countdown and turn it green
                 playerTurnDeadline = null;
 
-                // Update text
                 NextWarningTextBlock.Text = "CAST NOW!";
+                NextWarningTextBlock.Foreground = CastNowBrush;
+                NextWarningTextBlock.Visibility = Visibility.Visible;
                 
                 // TTS announcement for "cast now"
                 var audioConfig = rotationManager.Config.AudioAlerts;
@@ -441,14 +466,11 @@ namespace Rotatonator
                     ttsService.AnnounceCastNow();
                 }
                 
-                if (!rotationManager.Config.EnableVisualAlerts)
-                    return;
-                
-                // Turn overlay solid WHITE and keep it white
-                OverlayBorder.Background = new SolidColorBrush(Color.FromArgb(230, 255, 255, 255));
-                
-                // Set a timer to reset the overlay back to transparent after the cast window
-                // This ensures the overlay returns to normal even if the user doesn't cast
+                // With visual alerts on, the overlay background also turns green (steady, no flashing)
+                if (rotationManager.Config.EnableVisualAlerts)
+                    OverlayBorder.Background = CastNowOverlayBackground;
+
+                // Clear "CAST NOW" after one chain interval even if the player never casts
                 castNowResetTimer?.Stop();
                 castNowResetTimer = new DispatcherTimer
                 {
@@ -458,7 +480,7 @@ namespace Rotatonator
                 castNowResetTimer.Tick += (s, args) =>
                 {
                     castNowResetTimer?.Stop();
-                    OverlayBorder.Background = new SolidColorBrush(Color.FromArgb(204, 0, 0, 0));
+                    OverlayBorder.Background = NormalOverlayBackground;
                     NextWarningTextBlock.Visibility = Visibility.Hidden;
                 };
                 castNowResetTimer.Start();
