@@ -125,6 +125,22 @@ namespace Rotatonator
         }
 
         /// <summary>
+        /// Speak a short phrase. Queued, so overlapping alerts play one after another.
+        /// </summary>
+        public void Say(string text)
+        {
+            if (disposed || string.IsNullOrWhiteSpace(text)) return;
+            try
+            {
+                synthesizer.SpeakAsync(text);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[TTS] Error saying '{text}': {ex.Message}");
+            }
+        }
+
+        /// <summary>
         /// Convert number (1-20) to word
         /// </summary>
         private string NumberToWord(int number)

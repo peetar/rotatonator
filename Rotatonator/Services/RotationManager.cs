@@ -17,6 +17,27 @@ namespace Rotatonator
         private DispatcherTimer? playerTurnTimer;
         private DateTime? nextExpectedCastTime; // Track when the next heal should happen
 
+        // Recent CHs (chain members and anyone else using the prefix), in the order they were
+        // counted, for the time delta between landings and the "next gap" line. Interrupted CHs
+        // never land, so they are skipped. Written from the log thread, read from the UI thread.
+        private static readonly TimeSpan CompleteHealCastTime = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan MaxDeltaGap = TimeSpan.FromSeconds(30);
+        private const int MaxCastHistory = 20;
+        private const double GapTolerance = 1.10; // A gap must be at least 110% of the chain interval
+        private readonly List<CastRecord> castHistory = new();
+        private readonly object castHistoryLock = new();
+
+        private class CastRecord
+        {
+            public string HealerName = "";
+            public DateTime Start;
+            public bool Interrupted;
+            public TimeSpan? Delta;
+        }
+
+        /// <summary>Raised when a counted CH's delta to the previous CH changes after the fact (an earlier CH was interrupted).</summary>
+        public event EventHandler<CastDeltaEventArgs>? CastDeltaUpdated;
+
         public event EventHandler<HealCastEventArgs>? HealCastDetected;
         public event EventHandler<HealInterruptedEventArgs>? HealInterrupted;
         public event EventHandler<PlayerTurnEventArgs>? PlayerTurnStarting;
@@ -44,7 +65,7 @@ namespace Rotatonator
             });
         }
 
-        public void OnChainImport(string chainData, int delay)
+        public void OnChainImport(string chainData, double delay)
         {
             try
             {
@@ -67,7 +88,7 @@ namespace Rotatonator
                 {
                     // Update config
                     Config.Healers = healers;
-                    Config.ChainInterval = TimeSpan.FromSeconds(delay);
+                    Config.ChainInterval = TimeSpan.FromSeconds(Math.Round(delay, 1));
                     
                     // Notify that chain was imported
                     ChainImported?.Invoke(this, new ChainImportEventArgs
@@ -83,12 +104,12 @@ namespace Rotatonator
             }
         }
 
-        public void OnDelayOnlyImport(int delay)
+        public void OnDelayOnlyImport(double delay)
         {
             try
             {
                 // Update only the chain interval, keep the existing healers
-                Config.ChainInterval = TimeSpan.FromSeconds(delay);
+                Config.ChainInterval = TimeSpan.FromSeconds(Math.Round(delay, 1));
                 
                 // Notify that delay was imported
                 ChainImported?.Invoke(this, new ChainImportEventArgs
@@ -119,8 +140,7 @@ namespace Rotatonator
             int healerScore = 0;
             if (healerPosition > 0 && healerPosition <= Config.Healers.Count)
             {
-                int delaySeconds = (int)Math.Round(Config.ChainInterval.TotalSeconds);
-                scoredPoint = ScoreTracker.RecordCast(healerName, macroLogSecond, delaySeconds, lastMacroLogTime);
+                scoredPoint = ScoreTracker.RecordCast(healerName, macroLogSecond, Config.ChainInterval.TotalSeconds, lastMacroLogTime);
                 healerScore = ScoreTracker.GetScore(healerName);
                 lastMacroLogTime = macroLogSecond;
             }
@@ -147,6 +167,16 @@ namespace Rotatonator
             // Update next expected cast time
             nextExpectedCastTime = castTime + Config.ChainInterval;
 
+            // Time since the previous landing CH started (= how far apart they land)
+            TimeSpan? deltaFromPrevious;
+            lock (castHistoryLock)
+            {
+                deltaFromPrevious = ComputeDelta(castTime, castHistory.Count);
+                castHistory.Add(new CastRecord { HealerName = healerName, Start = castTime, Delta = deltaFromPrevious });
+                if (castHistory.Count > MaxCastHistory)
+                    castHistory.RemoveAt(0);
+            }
+
             // Raise event for UI update
             HealCastDetected?.Invoke(this, new HealCastEventArgs
             {
@@ -158,7 +188,8 @@ namespace Rotatonator
                 ExpectedCastTime = expectedCastTime, // May be null for first cast
                 SkipDDRScoring = skipDDRScoring,
                 HealerScore = healerScore,
-                ScoredPoint = scoredPoint
+                ScoredPoint = scoredPoint,
+                DeltaFromPrevious = deltaFromPrevious
             });
 
             lastCastTime = castTime;
@@ -185,12 +216,124 @@ namespace Rotatonator
 
             Console.WriteLine($"[RotationManager] Heal interrupted for {normalizedName} (position {index + 1})");
 
+            // An interrupted CH never lands: later CHs measure their delta from the one before it.
+            // Only a CH still within its cast time counts (an interrupted patch heal later doesn't).
+            var changedDeltas = new List<CastDeltaEventArgs>();
+            lock (castHistoryLock)
+            {
+                int recordIndex = castHistory.FindLastIndex(r => r.HealerName.Equals(normalizedName, StringComparison.OrdinalIgnoreCase));
+                if (recordIndex >= 0 && !castHistory[recordIndex].Interrupted &&
+                    DateTime.Now - castHistory[recordIndex].Start <= CompleteHealCastTime)
+                {
+                    castHistory[recordIndex].Interrupted = true;
+                    RecomputeDeltasFrom(recordIndex + 1, changedDeltas);
+                }
+            }
+
             HealInterrupted?.Invoke(this, new HealInterruptedEventArgs
             {
                 HealerName = normalizedName,
                 IsPlayerCast = isPlayerCast,
                 HealerPosition = index + 1
             });
+
+            foreach (var change in changedDeltas)
+                CastDeltaUpdated?.Invoke(this, change);
+        }
+
+        /// <summary>
+        /// Delta from the latest landing (non-interrupted) CH counted before history index
+        /// `beforeIndex` to `start`. Null if there is none, or it was more than MaxDeltaGap ago.
+        /// Call with castHistoryLock held.
+        /// </summary>
+        private TimeSpan? ComputeDelta(DateTime start, int beforeIndex)
+        {
+            for (int j = Math.Min(beforeIndex, castHistory.Count) - 1; j >= 0; j--)
+            {
+                if (castHistory[j].Interrupted) continue;
+                var delta = start - castHistory[j].Start;
+                return delta <= MaxDeltaGap ? delta : null;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Recomputes deltas for history records from index `from` on, collecting the ones that
+        /// changed. Call with castHistoryLock held; raise the events after releasing it.
+        /// </summary>
+        private void RecomputeDeltasFrom(int from, List<CastDeltaEventArgs> changed)
+        {
+            for (int i = Math.Max(0, from); i < castHistory.Count; i++)
+            {
+                var record = castHistory[i];
+                var delta = ComputeDelta(record.Start, i);
+                if (delta == record.Delta) continue;
+
+                record.Delta = delta;
+                changed.Add(new CastDeltaEventArgs { HealerName = record.HealerName, Delta = delta });
+            }
+        }
+
+        /// <summary>
+        /// Finds the next gap between CH landings that is at least 110% of the chain interval.
+        /// Landings are counted CHs (not interrupted) at start + CH cast time; the gap runs from
+        /// one landing to the next. If the next healer is overdue, the gap after the last
+        /// scheduled landing is open-ended and still growing: its size is the minimum it can be
+        /// if the next CH started right now. Null if there is no such gap, or the chain has been
+        /// idle for 30+ seconds.
+        /// </summary>
+        public NextGapInfo? GetNextLargeGap(DateTime now)
+        {
+            List<DateTime> landings;
+            lock (castHistoryLock)
+            {
+                landings = castHistory
+                    .Where(r => !r.Interrupted)
+                    .Select(r => r.Start + CompleteHealCastTime)
+                    .OrderBy(t => t)
+                    .ToList();
+            }
+            if (landings.Count == 0) return null;
+
+            // Gaps under 110% of the chain interval are normal timing jitter: ignore them
+            var threshold = TimeSpan.FromTicks((long)(Config.ChainInterval.Ticks * GapTolerance));
+
+            // Start from the most recent landing that has already happened (the gap may be in progress)
+            int first = landings.FindLastIndex(t => t <= now);
+            if (first < 0) first = 0;
+
+            for (int i = first; i < landings.Count - 1; i++)
+            {
+                var size = landings[i + 1] - landings[i];
+                if (landings[i + 1] > now && size >= threshold)
+                {
+                    var until = landings[i] - now;
+                    return new NextGapInfo
+                    {
+                        TimeUntilGap = until > TimeSpan.Zero ? until : TimeSpan.Zero,
+                        GapSize = size,
+                        IsOpenEnded = false
+                    };
+                }
+            }
+
+            // Open-ended gap after the last scheduled landing, if the next CH is overdue
+            var lastLanding = landings[^1];
+            if (now - lastLanding > MaxDeltaGap) return null; // Chain idle
+
+            var minimumSize = now + CompleteHealCastTime - lastLanding;
+            if (minimumSize >= threshold)
+            {
+                var until = lastLanding - now;
+                return new NextGapInfo
+                {
+                    TimeUntilGap = until > TimeSpan.Zero ? until : TimeSpan.Zero,
+                    GapSize = minimumSize,
+                    IsOpenEnded = true
+                };
+            }
+
+            return null;
         }
 
         private void CalculatePlayerTurn(string currentCaster, DateTime castTime)
@@ -305,6 +448,20 @@ namespace Rotatonator
         public bool SkipDDRScoring { get; set; } // Skip DDR scoring if heal is out of normal chain timing
         public int HealerScore { get; set; }
         public bool ScoredPoint { get; set; }
+        public TimeSpan? DeltaFromPrevious { get; set; } // Time since the previous landing CH started; null if none within 30s
+    }
+
+    public class NextGapInfo
+    {
+        public TimeSpan TimeUntilGap { get; set; } // Zero if the gap has already started
+        public TimeSpan GapSize { get; set; }
+        public bool IsOpenEnded { get; set; }      // Next CH overdue: size is a minimum and still growing
+    }
+
+    public class CastDeltaEventArgs : EventArgs
+    {
+        public string HealerName { get; set; } = "";
+        public TimeSpan? Delta { get; set; } // Null: no previous CH within range
     }
 
     public class HealInterruptedEventArgs : EventArgs
@@ -322,6 +479,6 @@ namespace Rotatonator
     public class ChainImportEventArgs : EventArgs
     {
         public List<string> Healers { get; set; } = new();
-        public int Delay { get; set; }
+        public double Delay { get; set; } // Seconds, in tenths
     }
 }

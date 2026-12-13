@@ -16,13 +16,17 @@ namespace Rotatonator
         private RotationManager? rotationManager;
         private Point overlayPosition = new Point(100, 100);
         private AudioAlertConfig audioAlertConfig = new AudioAlertConfig();
-        private int currentChainInterval = 6;
+        private double currentChainInterval = 6.0; // Seconds, in tenths
         private System.Windows.Threading.DispatcherTimer? autoDetectTimer;
         private readonly CloudSyncService cloudSyncService = new CloudSyncService();
         private readonly DiscordWebhookService discordWebhookService = new DiscordWebhookService();
         private readonly RespawnTimerService respawnTimerService = new RespawnTimerService();
         private readonly HealScoreTracker healScoreTracker = new HealScoreTracker();
         private bool isInitializing = true;
+        private readonly HealTracker healTracker = new HealTracker();
+        private HealTrackingSettings healTrackingSettings = new HealTrackingSettings();
+        private bool isLoadingHealUi = false;
+        private TextToSpeechService? healTts;
 
         private void UpdateLogMonitorUI(bool isMonitoring)
         {
@@ -83,6 +87,10 @@ namespace Rotatonator
             // Load saved settings
             LoadSavedSettings();
 
+            // Heal tracking voice alerts (work whether or not the overlay is open)
+            healTracker.PatchCast += _ => { if (healTrackingSettings.AnnouncePatch) SayHealAlert("patch"); };
+            healTracker.HotFading += _ => { if (healTrackingSettings.AnnounceHotFade) SayHealAlert("HoT fade"); };
+
             // Check if there is a more recently modified log file in the directory
             CheckForActiveCharacterChange();
 
@@ -100,13 +108,13 @@ namespace Rotatonator
             {
                 Interval = TimeSpan.FromSeconds(3)
             };
-            autoDetectTimer.Tick += (s, e) => CheckForActiveCharacterChange();
+            autoDetectTimer.Tick += (s, e) => { CheckForActiveCharacterChange(); UpdateHealTankStatus(); };
             autoDetectTimer.Start();
 
             // Wire up cloud sync service events
             cloudSyncService.ChainUpdatedFromCloud += OnChainUpdatedFromCloud;
             cloudSyncService.SyncStatusChanged += OnCloudSyncStatusChanged;
-            ChainPrefixTextBox.TextChanged += (s, e) => { cloudSyncService.CurrentPrefix = ChainPrefixTextBox.Text.Trim(); };
+            ChainPrefixTextBox.TextChanged += (s, e) => { cloudSyncService.CurrentPrefix = ChainPrefixTextBox.Text.Trim(); UpdateHealEstimates(); };
 
             // Wire up respawn timer service
             discordWebhookService.RespawnTimerService = respawnTimerService;
@@ -169,9 +177,13 @@ namespace Rotatonator
                 ChainHealersTextBox.Text = settings.ChainHealers;
             
             ChainPrefixTextBox.Text = settings.ChainPrefix;
-            currentChainInterval = (int)settings.ChainInterval;
+            currentChainInterval = settings.ChainInterval > 0
+                ? RoundToTenth(Math.Clamp(settings.ChainInterval, MinChainInterval, MaxChainInterval))
+                : 6.0;
             UpdateChainIntervalDisplay();
             VisualAlertsCheckBox.IsChecked = settings.EnableVisualAlerts;
+            DisableBlinkingCheckBox.IsChecked = settings.DisableBlinking;
+            MinHealBarsTextBox.Text = Math.Clamp(settings.MinHealBars, 0, 8).ToString();
             AudioBeepCheckBox.IsChecked = settings.EnableAudioBeep;
             DDRModeCheckBox.IsChecked = settings.EnableDDRMode;
             DDRSillyModeCheckBox.IsChecked = settings.EnableDDRSillyMode;
@@ -207,6 +219,10 @@ namespace Rotatonator
             EnableRaidRespawnTimersCheckBox.IsChecked = settings.EnableRaidRespawnTimers;
             respawnTimerService.IsEnabled = settings.EnableRaidRespawnTimers;
             
+            // Load patch heal / HoT tracking settings
+            healTrackingSettings = settings.HealTracking ?? new HealTrackingSettings();
+            LoadHealTrackingUI();
+
             // Load audio alert config
             if (settings.AudioAlerts != null)
             {
@@ -353,6 +369,7 @@ namespace Rotatonator
             LogFilePathTextBox.Text = newLogPath;
             PlayerNameTextBox.Text = newCharName;
             UpdateLogFileSize();
+            LoadHealTrackingUI();
 
             if (logMonitor != null && rotationManager != null)
             {
@@ -365,6 +382,7 @@ namespace Rotatonator
 
                 // Start new log monitor for the new character's log file
                 logMonitor = new LogMonitor(newLogPath, rotationManager);
+                logMonitor.HealTracker = healTracker;
                 logMonitor.PvpEventDetected += OnPvpEventDetected;
                 logMonitor.RaidKillEventDetected += OnRaidKillEventDetected;
                 logMonitor.Start();
@@ -410,32 +428,74 @@ namespace Rotatonator
             }
         }
 
+        private const double MinChainInterval = 1.0;
+        private const double MaxChainInterval = 10.0;
+        private const double ChainIntervalStep = 0.1;
+
+        /// <summary>Rounds a chain interval to tenths of a second.</summary>
+        private static double RoundToTenth(double seconds) => Math.Round(seconds * 10, MidpointRounding.AwayFromZero) / 10;
+
+        /// <summary>Formats a chain interval with one decimal, always using '.' (also used in set_delay exports).</summary>
+        private static string FormatInterval(double seconds) =>
+            RoundToTenth(seconds).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+
         private void UpdateChainIntervalDisplay()
         {
             if (ChainIntervalLabel != null)
             {
-                ChainIntervalLabel.Text = $"{currentChainInterval}s";
+                ChainIntervalLabel.Text = FormatInterval(currentChainInterval);
             }
+        }
+
+        private void SetChainInterval(double seconds)
+        {
+            double value = RoundToTenth(Math.Clamp(seconds, MinChainInterval, MaxChainInterval));
+            bool changed = Math.Abs(value - currentChainInterval) > 0.001;
+            currentChainInterval = value;
+            UpdateChainIntervalDisplay();
+            if (changed)
+                ExportDelayOnly();
         }
 
         private void DecreaseDelayButton_Click(object sender, RoutedEventArgs e)
         {
-            if (currentChainInterval > 1)
-            {
-                currentChainInterval--;
-                UpdateChainIntervalDisplay();
-                ExportDelayOnly();
-            }
+            SetChainInterval(currentChainInterval - ChainIntervalStep);
         }
 
         private void IncreaseDelayButton_Click(object sender, RoutedEventArgs e)
         {
-            if (currentChainInterval < 10)
+            SetChainInterval(currentChainInterval + ChainIntervalStep);
+        }
+
+        /// <summary>
+        /// Applies a typed interval (e.g. "4.5" or "4,5"); an invalid entry reverts to the current value.
+        /// </summary>
+        private void ApplyTypedChainInterval()
+        {
+            string text = (ChainIntervalLabel.Text ?? "").Trim().TrimEnd('s', 'S').Trim().Replace(',', '.');
+            if (double.TryParse(text, System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture, out double typed) && typed > 0)
             {
-                currentChainInterval++;
-                UpdateChainIntervalDisplay();
-                ExportDelayOnly();
+                SetChainInterval(typed);
             }
+            else
+            {
+                UpdateChainIntervalDisplay();
+            }
+        }
+
+        private void ChainIntervalLabel_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            if (e.Key == System.Windows.Input.Key.Enter)
+            {
+                ApplyTypedChainInterval();
+                e.Handled = true;
+            }
+        }
+
+        private void ChainIntervalLabel_LostFocus(object sender, RoutedEventArgs e)
+        {
+            ApplyTypedChainInterval();
         }
 
         private void CopyToClipboardWithFeedback(string textToCopy, string label)
@@ -480,8 +540,8 @@ namespace Rotatonator
         {
             try
             {
-                int delay = currentChainInterval;
-                string exportText = $"/rs Rotatonator set_delay: {delay}";
+                string delay = FormatInterval(currentChainInterval);
+                string exportText = $"/rs Rotatonator set_delay: {delay} seconds.";
                 CopyToClipboardWithFeedback(exportText, $"Delay ({delay}s)");
             }
             catch
@@ -514,8 +574,8 @@ namespace Rotatonator
                     chainParts.Append($"{position} {healers[i]}");
                 }
 
-                int delay = (int)currentChainInterval;
-                string exportText = $"/rs Rotatonator set_chain: {chainParts}, set_delay: {delay}";
+                double delay = RoundToTenth(currentChainInterval);
+                string exportText = $"/rs Rotatonator set_chain: {chainParts}, set_delay: {FormatInterval(delay)} seconds.";
 
                 CopyToClipboardWithFeedback(exportText, "Chain configuration");
 
@@ -786,6 +846,8 @@ namespace Rotatonator
                     ChainPrefix = ChainPrefixTextBox.Text.Trim(),
                     ChainInterval = TimeSpan.FromSeconds(currentChainInterval),
                     EnableVisualAlerts = VisualAlertsCheckBox.IsChecked ?? false,
+                    DisableBlinking = DisableBlinkingCheckBox.IsChecked ?? false,
+                    MinHealBars = ReadMinHealBars(),
                     EnableAudioBeep = AudioBeepCheckBox.IsChecked ?? false,
                     EnableAutoCast = AutoCastCheckBox.IsChecked ?? false,
                     CastHotkey = HotkeyTextBox.Text,
@@ -802,6 +864,8 @@ namespace Rotatonator
                     rotationManager.Config.ChainPrefix = config.ChainPrefix;
                     rotationManager.Config.ChainInterval = config.ChainInterval;
                     rotationManager.Config.EnableVisualAlerts = config.EnableVisualAlerts;
+                    rotationManager.Config.DisableBlinking = config.DisableBlinking;
+                    rotationManager.Config.MinHealBars = config.MinHealBars;
                     rotationManager.Config.EnableAudioBeep = config.EnableAudioBeep;
                     rotationManager.Config.EnableAutoCast = config.EnableAutoCast;
                     rotationManager.Config.CastHotkey = config.CastHotkey;
@@ -835,7 +899,8 @@ namespace Rotatonator
                 }
 
                 // Always create classic overlay (needed for DDR audio/score services)
-                overlayWindow = new OverlayWindow(rotationManager);
+                overlayWindow = new OverlayWindow(rotationManager, healTracker);
+                overlayWindow.ShowHealStrip = healTrackingSettings.Enabled;
                 overlayWindow.Left = overlayPosition.X;
                 overlayWindow.Top = overlayPosition.Y;
                 
@@ -862,6 +927,7 @@ namespace Rotatonator
 
                 // Start log monitoring
                 logMonitor = new LogMonitor(LogFilePathTextBox.Text, rotationManager);
+                logMonitor.HealTracker = healTracker;
                 logMonitor.PvpEventDetected += OnPvpEventDetected;
                 logMonitor.RaidKillEventDetected += OnRaidKillEventDetected;
                 logMonitor.Start();
@@ -928,6 +994,8 @@ namespace Rotatonator
             respawnTimerService.Dispose();
             StopMonitoring();
             overlayAnchor?.Close();
+            healTts?.Dispose();
+            healTts = null;
             base.OnClosed(e);
         }
 
@@ -946,7 +1014,7 @@ namespace Rotatonator
                 // Play chain updated sound notification
                 SoundService.PlayChainUpdatedSound();
                 
-                StatusTextBlock.Text = $"Chain imported! {e.Healers.Count} healers, {e.Delay}s interval. Monitoring restarted.";
+                StatusTextBlock.Text = $"Chain imported! {e.Healers.Count} healers, {FormatInterval(e.Delay)}s interval. Monitoring restarted.";
                 StatusTextBlock.Foreground = System.Windows.Media.Brushes.LimeGreen;
                 
                 // Update overlay if it exists
@@ -976,7 +1044,7 @@ namespace Rotatonator
                 // Play chain updated sound notification
                 SoundService.PlayChainUpdatedSound();
                 
-                StatusTextBlock.Text = $"Cloud chain update received! {e.Healers.Count} healers, {e.Delay}s interval.";
+                StatusTextBlock.Text = $"Cloud chain update received! {e.Healers.Count} healers, {FormatInterval(e.Delay)}s interval.";
                 StatusTextBlock.Foreground = System.Windows.Media.Brushes.DeepSkyBlue;
                 
                 // Update overlay if it exists
@@ -1025,6 +1093,41 @@ namespace Rotatonator
             if (isInitializing) return;
 
             SoundService.PlaySoundOnChainUpdate = PlaySoundOnChainUpdateCheckBox.IsChecked == true;
+            SaveCurrentSettings();
+        }
+
+        private void DisableBlinkingCheckBox_Changed(object sender, RoutedEventArgs e)
+        {
+            if (isInitializing) return;
+
+            // Apply immediately to a running rotation so the overlay stops (or resumes) blinking live
+            if (rotationManager != null)
+                rotationManager.Config.DisableBlinking = DisableBlinkingCheckBox.IsChecked == true;
+            SaveCurrentSettings();
+        }
+
+        /// <summary>Reads the "always show N heal bars" box, clamped to 0-8 (blank or invalid = 0).</summary>
+        private int ReadMinHealBars()
+        {
+            if (MinHealBarsTextBox == null) return 0;
+            return int.TryParse(MinHealBarsTextBox.Text.Trim(), out int n) ? Math.Clamp(n, 0, 8) : 0;
+        }
+
+        private void MinHealBarsTextBox_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
+        {
+            if (isInitializing || MinHealBarsTextBox == null) return;
+
+            int bars = ReadMinHealBars();
+            // Snap the box to the clamped value when the user types something out of range (e.g. 9)
+            if (MinHealBarsTextBox.Text.Trim().Length > 0 && MinHealBarsTextBox.Text.Trim() != bars.ToString())
+            {
+                MinHealBarsTextBox.Text = bars.ToString();
+                MinHealBarsTextBox.CaretIndex = MinHealBarsTextBox.Text.Length;
+                return; // the reassignment fires TextChanged again
+            }
+
+            if (rotationManager != null)
+                rotationManager.Config.MinHealBars = bars;
             SaveCurrentSettings();
         }
 
@@ -1210,6 +1313,8 @@ namespace Rotatonator
                 ChainInterval = currentChainInterval,
                 ShowOverlay = true,
                 EnableVisualAlerts = VisualAlertsCheckBox?.IsChecked ?? true,
+                DisableBlinking = DisableBlinkingCheckBox?.IsChecked ?? false,
+                MinHealBars = ReadMinHealBars(),
                 EnableAudioBeep = AudioBeepCheckBox?.IsChecked ?? false,
                 AudioAlerts = audioAlertConfig,
                 EnableDDRMode = DDRModeCheckBox?.IsChecked ?? false,
@@ -1220,7 +1325,8 @@ namespace Rotatonator
                 DiscordWebhookUrl = DiscordWebhookUrlTextBox?.Text?.Trim() ?? "",
                 PublishPvpToDiscord = PublishPvpToDiscordCheckBox?.IsChecked ?? false,
                 PublishRaidKillsToDiscord = PublishRaidKillsToDiscordCheckBox?.IsChecked ?? false,
-                EnableRaidRespawnTimers = EnableRaidRespawnTimersCheckBox?.IsChecked ?? true
+                EnableRaidRespawnTimers = EnableRaidRespawnTimersCheckBox?.IsChecked ?? true,
+                HealTracking = healTrackingSettings
             };
             
             SettingsManager.SaveSettings(settings);
@@ -1344,6 +1450,153 @@ namespace Rotatonator
                 StatusTextBlock.Text = $"Scoreboard reset ({DateTime.Now:HH:mm:ss}).";
                 StatusTextBlock.Foreground = System.Windows.Media.Brushes.Orange;
             }
+        }
+
+        // ===================== Patch Heal & HoT Tracking =====================
+
+        private string CurrentProfileKey()
+        {
+            string name = PlayerNameTextBox?.Text?.Trim() ?? "";
+            return string.IsNullOrEmpty(name) ? "_default" : name;
+        }
+
+        private HealerProfile GetOrCreateProfile()
+        {
+            string key = CurrentProfileKey();
+            // JSON round-trips lose the case-insensitive comparer, so match keys manually
+            var existingKey = healTrackingSettings.Profiles.Keys
+                .FirstOrDefault(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
+            if (existingKey != null)
+                return healTrackingSettings.Profiles[existingKey];
+
+            var profile = new HealerProfile();
+            healTrackingSettings.Profiles[key] = profile;
+            return profile;
+        }
+
+        private void LoadHealTrackingUI()
+        {
+            if (PatchSpellComboBox == null) return;
+            isLoadingHealUi = true;
+            try
+            {
+                if (PatchSpellComboBox.ItemsSource == null) PatchSpellComboBox.ItemsSource = HealMacroBuilder.PatchSpells;
+                if (HotSpellComboBox.ItemsSource == null) HotSpellComboBox.ItemsSource = HealMacroBuilder.HotSpells;
+
+                var p = GetOrCreateProfile();
+                string who = CurrentProfileKey() == "_default" ? "no character detected" : CurrentProfileKey();
+                HealProfileHeaderTextBlock.Text = $"Macro builder ({who})";
+
+                HealChannelTextBox.Text = p.Channel;
+                PatchSpellComboBox.SelectedItem = HealMacroBuilder.GetPatchSpell(p.PatchSpellKey);
+                HasteFocusComboBox.SelectedIndex = p.HasteFocusPct >= 30 ? 2 : p.HasteFocusPct >= 20 ? 1 : 0;
+                BofaCheckBox.IsChecked = p.HasBofa;
+                HotSpellComboBox.SelectedItem = HealMacroBuilder.GetHotSpell(p.HotKey);
+                HotMaxAaCheckBox.IsChecked = p.HotMaxAa;
+                HotFocusCheckBox.IsChecked = p.HotFocus;
+                HealTrackingEnabledCheckBox.IsChecked = healTrackingSettings.Enabled;
+                AnnouncePatchCheckBox.IsChecked = healTrackingSettings.AnnouncePatch;
+                AnnounceHotFadeCheckBox.IsChecked = healTrackingSettings.AnnounceHotFade;
+            }
+            finally
+            {
+                isLoadingHealUi = false;
+            }
+            ApplyHealTrackingSettings();
+            UpdateHealEstimates();
+            UpdateHealTankStatus();
+        }
+
+        private void ReadHealTrackingUI()
+        {
+            healTrackingSettings.Enabled = HealTrackingEnabledCheckBox.IsChecked == true;
+            healTrackingSettings.AnnouncePatch = AnnouncePatchCheckBox.IsChecked == true;
+            healTrackingSettings.AnnounceHotFade = AnnounceHotFadeCheckBox.IsChecked == true;
+
+            var p = GetOrCreateProfile();
+            p.Channel = HealChannelTextBox.Text.Trim();
+            if (PatchSpellComboBox.SelectedItem is PatchSpell patch) p.PatchSpellKey = patch.Key;
+            p.HasteFocusPct = HasteFocusComboBox.SelectedItem is System.Windows.Controls.ComboBoxItem hi && int.TryParse(hi.Tag?.ToString(), out int haste) ? haste : 0;
+            p.HasBofa = BofaCheckBox.IsChecked == true;
+            if (HotSpellComboBox.SelectedItem is HotSpell hot) p.HotKey = hot.Key;
+            p.HotMaxAa = HotMaxAaCheckBox.IsChecked == true;
+            p.HotFocus = HotFocusCheckBox.IsChecked == true;
+        }
+
+        private void SayHealAlert(string text)
+        {
+            // Called from the log/timer threads; marshal so the synthesizer is created and used on one thread.
+            Dispatcher.InvokeAsync(() =>
+            {
+                try
+                {
+                    healTts ??= new TextToSpeechService();
+                    healTts.Say(text);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[TTS] Heal alert failed: {ex.Message}");
+                }
+            });
+        }
+
+        private void ApplyHealTrackingSettings()
+        {
+            if (overlayWindow != null)
+                overlayWindow.ShowHealStrip = healTrackingSettings.Enabled;
+        }
+
+        private string CurrentChainPrefix()
+        {
+            string prefix = ChainPrefixTextBox?.Text?.Trim() ?? "";
+            return string.IsNullOrEmpty(prefix) ? "D&D" : prefix;
+        }
+
+        private void UpdateHealEstimates()
+        {
+            if (PatchEstimateTextBlock == null || HotEstimateTextBlock == null) return;
+            var p = GetOrCreateProfile();
+            string prefix = CurrentChainPrefix();
+
+            var spell = HealMacroBuilder.GetPatchSpell(p.PatchSpellKey);
+            string hasteNote = spell.Hasteable
+                ? $"{HealMacroBuilder.TotalHastePct(p):0}% haste"
+                : "not affected by haste";
+            PatchEstimateTextBlock.Text =
+                $"{HealMacroBuilder.FormatSeconds(HealMacroBuilder.PatchCastSec(p))}s cast ({hasteNote})\n{HealMacroBuilder.BuildPatchMacro(prefix, p)}";
+
+            int ticks = HealMacroBuilder.HotTicks(p);
+            HotEstimateTextBlock.Text =
+                $"{ticks} ticks ({ticks * 6}s)\n{HealMacroBuilder.BuildHotMacro(prefix, p)}";
+        }
+
+        private void UpdateHealTankStatus()
+        {
+            if (HealTankStatusTextBlock == null) return;
+            string? tank = healTracker.CurrentTank;
+            HealTankStatusTextBlock.Text = tank != null ? $"Tank (last CH target): {tank}" : "Tank: waiting for a CH";
+        }
+
+        private void HealTrackingField_Changed(object sender, RoutedEventArgs e)
+        {
+            if (isLoadingHealUi || HealTrackingEnabledCheckBox == null || HotFocusCheckBox == null || HealChannelTextBox == null
+                || AnnouncePatchCheckBox == null || AnnounceHotFadeCheckBox == null) return;
+            ReadHealTrackingUI();
+            ApplyHealTrackingSettings();
+            UpdateHealEstimates();
+            SaveCurrentSettings();
+        }
+
+        private void CopyPatchMacroButton_Click(object sender, RoutedEventArgs e)
+        {
+            ReadHealTrackingUI();
+            CopyToClipboardWithFeedback(HealMacroBuilder.BuildPatchMacro(CurrentChainPrefix(), GetOrCreateProfile()), "Patch heal macro line");
+        }
+
+        private void CopyHotMacroButton_Click(object sender, RoutedEventArgs e)
+        {
+            ReadHealTrackingUI();
+            CopyToClipboardWithFeedback(HealMacroBuilder.BuildHotMacro(CurrentChainPrefix(), GetOrCreateProfile()), "HoT macro line");
         }
     }
 }

@@ -13,6 +13,8 @@ namespace Rotatonator
         public double ChainInterval { get; set; } = 6.0;
         public bool ShowOverlay { get; set; } = true;
         public bool EnableVisualAlerts { get; set; } = true;
+        public bool DisableBlinking { get; set; } = false;
+        public int MinHealBars { get; set; } = 0;
         public bool EnableAudioBeep { get; set; } = false;
         public AudioAlertConfig? AudioAlerts { get; set; }
         public bool EnableDDRMode { get; set; } = false;
@@ -24,6 +26,7 @@ namespace Rotatonator
         public bool PublishPvpToDiscord { get; set; } = false;
         public bool PublishRaidKillsToDiscord { get; set; } = false;
         public bool EnableRaidRespawnTimers { get; set; } = true;
+        public HealTrackingSettings HealTracking { get; set; } = new HealTrackingSettings();
     }
 
     public static class SettingsManager

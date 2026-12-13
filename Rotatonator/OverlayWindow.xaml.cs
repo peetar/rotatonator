@@ -1,5 +1,6 @@
 using System;
 using System.Collections.ObjectModel;
+using System.Linq;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -29,15 +30,21 @@ namespace Rotatonator
         private DispatcherTimer? warningFlashTimer;
         private DispatcherTimer? castNowResetTimer;
         private DateTime lastHealTime = DateTime.MinValue;
+        private DateTime? playerTurnDeadline; // When "YOU'RE NEXT!" reaches 0; null when no countdown is running
         private readonly TextToSpeechService ttsService;
         private readonly DDRScoreTracker ddrScoreTracker;
         private readonly DDRAudioService ddrAudioService;
+        private readonly HealTracker? healTracker;
 
-        public OverlayWindow(RotationManager manager)
+        /// <summary>Show the compact patch heal / HoT strip under the CH list.</summary>
+        public bool ShowHealStrip { get; set; } = true;
+
+        public OverlayWindow(RotationManager manager, HealTracker? tracker = null)
         {
             InitializeComponent();
             
             rotationManager = manager;
+            healTracker = tracker;
             activeHeals = new ObservableCollection<HealTimerViewModel>();
             ActiveHealsItemsControl.ItemsSource = activeHeals;
             ttsService = new TextToSpeechService();
@@ -59,11 +66,13 @@ namespace Rotatonator
             rotationManager.HealInterrupted += OnHealInterrupted;
             rotationManager.PlayerTurnStarting += OnPlayerTurnStarting;
             rotationManager.PlayerTurnNow += OnPlayerTurnNow;
+            rotationManager.CastDeltaUpdated += OnCastDeltaUpdated;
 
-            // Update timer for countdown
-            updateTimer = new DispatcherTimer
+            // Update timer for countdown. 50ms so each 0.1s step is displayed on time
+            // (a 100ms timer drifts and can skip or repeat tenths).
+            updateTimer = new DispatcherTimer(DispatcherPriority.Render)
             {
-                Interval = TimeSpan.FromMilliseconds(100)
+                Interval = TimeSpan.FromMilliseconds(50)
             };
             updateTimer.Tick += UpdateTimer_Tick;
             updateTimer.Start();
@@ -84,7 +93,70 @@ namespace Rotatonator
         {
             var config = rotationManager.Config;
             int position = rotationManager.GetPlayerPosition() + 1;
-            ChainInfoTextBlock.Text = $"Chain: {config.Healers.Count} healers | Your position: {position} | Interval: {config.ChainInterval.TotalSeconds}s";
+
+            // Built from runs so "Your position" can be highlighted on its own
+            var inlines = ChainInfoTextBlock.Inlines;
+            inlines.Clear();
+            inlines.Add(new System.Windows.Documents.Run($"Chain: {config.Healers.Count} healers | "));
+            if (position > 0)
+            {
+                inlines.Add(new System.Windows.Documents.Run($"Your position: {position}"));
+            }
+            else
+            {
+                // Player name not found in the chain list: make it impossible to miss
+                inlines.Add(new System.Windows.Documents.Run("Your position: 0")
+                {
+                    FontWeight = FontWeights.Bold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(255, 68, 68))
+                });
+            }
+            inlines.Add(new System.Windows.Documents.Run($" | Interval: {config.ChainInterval.TotalSeconds:F1}s"));
+        }
+
+        /// <summary>
+        /// Formats a countdown in tenths of a second, rounding up so it never shows 0.0s while time remains.
+        /// </summary>
+        private static string FormatTenths(TimeSpan remaining)
+        {
+            double tenths = Math.Ceiling(Math.Max(0, remaining.TotalSeconds) * 10) / 10;
+            return $"{tenths:F1}s";
+        }
+
+        private static readonly Brush GapAheadBrush = new SolidColorBrush(Color.FromRgb(255, 193, 7)); // Amber
+        private static readonly Brush GapNowBrush = new SolidColorBrush(Color.FromRgb(255, 68, 68));   // Red
+
+        /// <summary>
+        /// Shows the next gap between CH landings that is at least 110% of the chain interval:
+        /// time until it starts, then its size. "+" marks an open-ended gap (next CH overdue).
+        /// </summary>
+        private void UpdateNextGap(DateTime now)
+        {
+            var gap = rotationManager.GetNextLargeGap(now);
+            if (gap == null)
+            {
+                // Blank, but the line keeps its space so the overlay doesn't resize
+                NextGapTextBlock.Text = " ";
+                return;
+            }
+
+            double until = Math.Round(gap.TimeUntilGap.TotalSeconds, 1);
+            string size = $"{gap.GapSize.TotalSeconds:F1}{(gap.IsOpenEnded ? "+" : "")} s";
+            NextGapTextBlock.Text = $"Next gap in {until:F1} s  |  {size} long";
+            NextGapTextBlock.Foreground = until <= 0 ? GapNowBrush : GapAheadBrush;
+        }
+
+        private void OnCastDeltaUpdated(object? sender, CastDeltaEventArgs e)
+        {
+            Dispatcher.Invoke(() =>
+            {
+                // An earlier CH was interrupted: this CH now measures from the one before it
+                foreach (var heal in activeHeals)
+                {
+                    if (!heal.IsInterrupted && heal.HealerName.Equals(e.HealerName, StringComparison.OrdinalIgnoreCase))
+                        heal.DeltaFromPrevious = e.Delta;
+                }
+            });
         }
 
         public void ResetAlerts()
@@ -93,6 +165,7 @@ namespace Rotatonator
             {
                 warningFlashTimer?.Stop();
                 castNowResetTimer?.Stop();
+                playerTurnDeadline = null;
                 OverlayBorder.Background = new SolidColorBrush(Color.FromArgb(204, 0, 0, 0));
                 NextWarningTextBlock.Visibility = Visibility.Collapsed;
             });
@@ -185,6 +258,7 @@ namespace Rotatonator
                 // If this is the player casting, hide the "YOU'RE NEXT" warning
                 if (e.IsPlayerCast)
                 {
+                    playerTurnDeadline = null;
                     NextWarningTextBlock.Visibility = Visibility.Collapsed;
                 }
                 
@@ -207,7 +281,8 @@ namespace Rotatonator
                     TotalTime = 10.0, // Complete Heal cast time is ~10 seconds
                     IsPlayerCast = e.IsPlayerCast,
                     ChainDelay = rotationManager.Config.ChainInterval,
-                    IsInRecastDelay = true // Starts in recast delay
+                    IsInRecastDelay = true, // Starts in recast delay
+                    DeltaFromPrevious = e.DeltaFromPrevious
                 };
 
                 activeHeals.Add(viewModel);
@@ -226,7 +301,8 @@ namespace Rotatonator
                         var heal = activeHeals[i];
                         heal.IsInterrupted = true;
                         heal.InterruptedAt = DateTime.Now;
-                        heal.TimeRemaining = "INTERRUPTED!";
+                        heal.TimeRemaining = "INTERRUPTED";
+                        heal.ProgressValue = heal.TotalTime; // Solid full red bar
                         heal.InterruptFlashState = true;
                     }
                 }
@@ -237,7 +313,9 @@ namespace Rotatonator
         {
             Dispatcher.Invoke(() =>
             {
-                NextWarningTextBlock.Text = $"YOU'RE NEXT! ({e.TimeUntilCast.TotalSeconds}s)";
+                // The countdown text is refreshed every overlay tick from this deadline
+                playerTurnDeadline = DateTime.Now + e.TimeUntilCast;
+                NextWarningTextBlock.Text = $"YOU'RE NEXT! ({FormatTenths(e.TimeUntilCast)})";
                 NextWarningTextBlock.Visibility = Visibility.Visible;
                 
                 // TTS announcement for "you're next"
@@ -262,16 +340,22 @@ namespace Rotatonator
                 {
                     var elapsed = DateTime.Now - startTime;
                     var remaining = e.TimeUntilCast - elapsed;
-                    
-                    // Update countdown text
-                    NextWarningTextBlock.Text = $"YOU'RE NEXT! ({remaining.TotalSeconds:F1}s)";
-                    
+
                     // Flash white, getting faster as we approach 0
                     // Start at 1000ms, speed up to 100ms
                     double progress = Math.Min(1.0, Math.Max(0, 1.0 - (remaining.TotalSeconds / e.TimeUntilCast.TotalSeconds)));
                     int newInterval = (int)(1000 - (progress * 900)); // 1000ms -> 100ms
                     warningFlashTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(newInterval, 100));
-                    
+
+                    // Blinking disabled: keep the countdown text ticking but hold the background steady
+                    if (rotationManager.Config.DisableBlinking)
+                    {
+                        warningFlashTimer.Interval = TimeSpan.FromMilliseconds(100);
+                        isWhite = false;
+                        OverlayBorder.Background = originalBrush;
+                        return;
+                    }
+
                     isWhite = !isWhite;
                     OverlayBorder.Background = isWhite ? whiteBrush : originalBrush;
                 };
@@ -282,8 +366,9 @@ namespace Rotatonator
         {
             Dispatcher.Invoke(() =>
             {
-                // Stop the flashing timer
+                // Stop the flashing timer and the countdown
                 warningFlashTimer?.Stop();
+                playerTurnDeadline = null;
                 
                 // Update text
                 NextWarningTextBlock.Text = "CAST NOW!";
@@ -322,32 +407,62 @@ namespace Rotatonator
         private void UpdateTimer_Tick(object? sender, EventArgs e)
         {
             var now = DateTime.Now;
+
+            // "YOU'RE NEXT!" countdown in tenths, refreshed every tick
+            if (playerTurnDeadline.HasValue && NextWarningTextBlock.Visibility == Visibility.Visible)
+            {
+                NextWarningTextBlock.Text = $"YOU'RE NEXT! ({FormatTenths(playerTurnDeadline.Value - now)})";
+            }
+
+            bool healStripActive = UpdateHealStrip(now);
+            UpdateReservedHealBars();
             
             // Check if we should hide the overlay due to inactivity (only if DDR mode is not enabled)
             if (!rotationManager.Config.EnableDDRMode && 
                 lastHealTime != DateTime.MinValue && 
                 (now - lastHealTime).TotalSeconds > 30)
             {
-                if (Visibility == Visibility.Visible)
-                    Visibility = Visibility.Collapsed;
-                return;
+                if (healStripActive)
+                {
+                    if (Visibility != Visibility.Visible)
+                        Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    if (Visibility == Visibility.Visible)
+                        Visibility = Visibility.Collapsed;
+                    return;
+                }
             }
-            
+
+            UpdateNextGap(now);
+
             for (int i = activeHeals.Count - 1; i >= 0; i--)
             {
                 var heal = activeHeals[i];
 
-                // If interrupted, flash red for 1.5 seconds before removing the bar
+                // Interrupted: keep the red "INTERRUPTED" bar until the cast would have finished
+                // (at least 2 seconds), or until this healer's next CH replaces it.
+                // It flashes for the first 1.5 seconds (unless blinking is disabled), then holds steady.
                 if (heal.IsInterrupted)
                 {
-                    var interruptedElapsed = now - (heal.InterruptedAt ?? now);
-                    if (interruptedElapsed.TotalSeconds >= 1.5)
+                    var interruptedAt = heal.InterruptedAt ?? now;
+                    var clearAt = heal.CastTime + TimeSpan.FromSeconds(10);
+                    if (clearAt < interruptedAt + TimeSpan.FromSeconds(2))
+                        clearAt = interruptedAt + TimeSpan.FromSeconds(2);
+
+                    var interruptedElapsed = now - interruptedAt;
+                    if (now >= clearAt)
                     {
                         activeHeals.RemoveAt(i);
                     }
                     else
                     {
-                        heal.InterruptFlashState = !heal.InterruptFlashState;
+                        bool flashOn = rotationManager.Config.DisableBlinking ||
+                                       interruptedElapsed.TotalSeconds >= 1.5 ||
+                                       ((long)(interruptedElapsed.TotalMilliseconds / 150)) % 2 == 0;
+                        if (heal.InterruptFlashState != flashOn)
+                            heal.InterruptFlashState = flashOn;
                     }
                     continue;
                 }
@@ -361,15 +476,121 @@ namespace Rotatonator
                 }
                 else
                 {
-                    // Round to nearest 0.5 seconds
-                    double roundedSeconds = Math.Round(remaining.TotalSeconds * 2) / 2;
-                    heal.TimeRemaining = $"{roundedSeconds:F1}s";
+                    heal.TimeRemaining = FormatTenths(remaining);
                     heal.ProgressValue = elapsed.TotalSeconds;
                     
                     // Check if this healer is still in recast delay
                     heal.IsInRecastDelay = elapsed < heal.ChainDelay;
                 }
             }
+        }
+
+        // Height of one heal card including its margin. Starts as an estimate from the template
+        // (padding 16 + name ~17 + bar 16 + margin 6) and is replaced by a real measurement once a card renders.
+        private double healBarSlotHeight = 55;
+
+        /// <summary>
+        /// Keeps the heal list at least MinHealBars cards tall so the overlay doesn't grow and
+        /// shrink as healers come and go. More active heals than that still grow the list.
+        /// </summary>
+        private void UpdateReservedHealBars()
+        {
+            int bars = Math.Clamp(rotationManager.Config.MinHealBars, 0, 8);
+
+            if (activeHeals.Count > 0 &&
+                ActiveHealsItemsControl.ItemContainerGenerator.ContainerFromIndex(0) is FrameworkElement card &&
+                card.ActualHeight > 0)
+            {
+                // The container wraps the template Border; its ActualHeight excludes the Border's 3px top/bottom margin
+                double measured = card.ActualHeight;
+                if (card is System.Windows.Controls.ContentPresenter cp && VisualTreeHelper.GetChildrenCount(cp) > 0 &&
+                    VisualTreeHelper.GetChild(cp, 0) is FrameworkElement inner)
+                {
+                    measured = inner.ActualHeight + inner.Margin.Top + inner.Margin.Bottom;
+                }
+                healBarSlotHeight = measured;
+            }
+
+            double minHeight = bars * healBarSlotHeight;
+            if (Math.Abs(ActiveHealsItemsControl.MinHeight - minHeight) > 0.5)
+                ActiveHealsItemsControl.MinHeight = minHeight;
+        }
+
+        private static readonly Brush HotBrush = new SolidColorBrush(Color.FromRgb(128, 222, 234));
+        private static readonly Brush DimBrush = new SolidColorBrush(Color.FromRgb(136, 136, 136));
+        private static readonly Brush WarnBrush = new SolidColorBrush(Color.FromRgb(255, 152, 0));
+
+        /// <summary>
+        /// Renders the compact heal strip (tank only). Two short lines at most:
+        ///   🛡 Crunch · Elixir (Ann) ........ 18s   (or "no HoT")
+        ///   ▸ Patch: Bob 1.4s · Ann 2.9s
+        /// Returns true when the strip has something to show.
+        /// </summary>
+        private bool UpdateHealStrip(DateTime now)
+        {
+            if (healTracker == null || !ShowHealStrip)
+            {
+                HealStripBorder.Visibility = Visibility.Collapsed;
+                return false;
+            }
+
+            var snap = healTracker.Snapshot(now);
+            if (snap.IsEmpty)
+            {
+                HealStripBorder.Visibility = Visibility.Collapsed;
+                return false;
+            }
+
+            HealStripBorder.Visibility = Visibility.Visible;
+            string tankLabel = $"🛡 {snap.Tank}";
+            var hot = snap.Hot;
+
+            // --- HoT line ---
+            if (hot != null)
+            {
+                HotLineTextBlock.Text = $"{tankLabel} · {hot.DisplayName} ({hot.Healer})";
+                HotLineTextBlock.Foreground = HotBrush;
+            }
+            else
+            {
+                HotLineTextBlock.Text = $"{tankLabel} · no HoT";
+                HotLineTextBlock.Foreground = DimBrush;
+            }
+
+            if (hot != null)
+            {
+                double remaining = Math.Max(0, (hot.EndsAt - now).TotalSeconds);
+                HotTimeTextBlock.Text = $"{remaining:0}s";
+                HotTimeTextBlock.Foreground = HotLineTextBlock.Foreground;
+                HotProgressBar.Value = hot.DurationSec > 0 ? Math.Clamp(remaining / hot.DurationSec, 0, 1) : 0;
+                HotTimeTextBlock.Visibility = Visibility.Visible;
+                HotProgressBar.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                HotTimeTextBlock.Visibility = Visibility.Collapsed;
+                HotProgressBar.Visibility = Visibility.Collapsed;
+            }
+
+            // --- Patch line ---
+            if (snap.Patches.Count > 0)
+            {
+                const int maxShown = 4;
+                var parts = snap.Patches.Take(maxShown).Select(p =>
+                {
+                    double left = (p.LandsAt - now).TotalSeconds;
+                    return left > 0 ? $"{p.Healer} {left:0.0}s" : $"{p.Healer} ✓";
+                });
+                string more = snap.Patches.Count > maxShown ? $" +{snap.Patches.Count - maxShown}" : "";
+                PatchLineTextBlock.Text = $"▸ Patch: {string.Join(" · ", parts)}{more}";
+                PatchLineTextBlock.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                PatchLineTextBlock.Visibility = Visibility.Collapsed;
+            }
+
+            return true;
         }
 
         protected override void OnClosed(EventArgs e)
@@ -379,6 +600,7 @@ namespace Rotatonator
             rotationManager.HealInterrupted -= OnHealInterrupted;
             rotationManager.PlayerTurnStarting -= OnPlayerTurnStarting;
             rotationManager.PlayerTurnNow -= OnPlayerTurnNow;
+            rotationManager.CastDeltaUpdated -= OnCastDeltaUpdated;
             ttsService?.Dispose();
             ddrAudioService?.Dispose();
             base.OnClosed(e);
@@ -446,6 +668,24 @@ namespace Rotatonator
         public bool IsPlayerCast { get; set; }
         public TimeSpan ChainDelay { get; set; } = TimeSpan.FromSeconds(6);
         public DateTime? InterruptedAt { get; set; }
+
+        private TimeSpan? deltaFromPrevious;
+
+        /// <summary>Time since the previous landing CH started (null: none within 30s).</summary>
+        public TimeSpan? DeltaFromPrevious
+        {
+            get => deltaFromPrevious;
+            set
+            {
+                deltaFromPrevious = value;
+                OnPropertyChanged(nameof(DeltaFromPrevious));
+                OnPropertyChanged(nameof(DeltaText));
+            }
+        }
+
+        public string DeltaText => deltaFromPrevious.HasValue
+            ? $"Δ{deltaFromPrevious.Value.TotalSeconds:F1} s"
+            : "";
 
         public bool IsInterrupted
         {

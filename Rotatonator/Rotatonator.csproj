@@ -9,9 +9,9 @@
     <ApplicationIcon>icon.ico</ApplicationIcon>
     <AssemblyName>Rotatonator</AssemblyName>
     <RootNamespace>Rotatonator</RootNamespace>
-    <Version>1.6.2</Version>
-    <AssemblyVersion>1.6.2.0</AssemblyVersion>
-    <FileVersion>1.6.2.0</FileVersion>
+    <Version>1.7.0</Version>
+    <AssemblyVersion>1.7.0.0</AssemblyVersion>
+    <FileVersion>1.7.0.0</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -24,5 +24,33 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>
+
+  <!--
+    Release builds also produce a zip with everything needed to run:
+      bin\Release\Rotatonator-v<Version>.zip
+    It contains the build output (exe, dll, NAudio, System.Speech, runtimes\, Audio\) minus
+    debug symbols. Requires the .NET 8 Desktop Runtime on the target PC (not bundled).
+  -->
+  <Target Name="PackageReleaseZip" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <PackageName>Rotatonator-v$(Version)</PackageName>
+      <PackageStagingDir>$(MSBuildProjectDirectory)\obj\package\$(PackageName)</PackageStagingDir>
+      <PackageZipPath>$(MSBuildProjectDirectory)\bin\Release\$(PackageName).zip</PackageZipPath>
+      <!-- %0D%0A = line break -->
+      <PackageReadmeText>Rotatonator v$(Version)%0D%0A%0D%0ATo run: unzip this folder anywhere and run Rotatonator.exe.%0D%0AKeep all files together%3B Rotatonator.exe needs the other files and the Audio folder beside it.%0D%0A%0D%0ARequires the .NET 8 Desktop Runtime (x64):%0D%0Ahttps://dotnet.microsoft.com/download/dotnet/8.0</PackageReadmeText>
+    </PropertyGroup>
+
+    <ItemGroup>
+      <PackageFiles Include="$(OutDir)**\*" Exclude="$(OutDir)**\*.pdb" />
+    </ItemGroup>
+
+    <RemoveDir Directories="$(PackageStagingDir)" />
+    <Copy SourceFiles="@(PackageFiles)"
+          DestinationFiles="@(PackageFiles->'$(PackageStagingDir)\%(RecursiveDir)%(Filename)%(Extension)')" />
+    <WriteLinesToFile File="$(PackageStagingDir)\README.txt" Lines="$(PackageReadmeText)" Overwrite="true" />
+    <ZipDirectory SourceDirectory="$(PackageStagingDir)" DestinationFile="$(PackageZipPath)" Overwrite="true" />
+
+    <Message Importance="high" Text="Rotatonator package: $(PackageZipPath)" />
+  </Target>
 
 </Project>

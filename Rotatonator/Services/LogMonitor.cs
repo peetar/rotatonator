@@ -19,14 +19,39 @@ namespace Rotatonator
         private readonly string logFilePath;
         private readonly RotationManager rotationManager;
         private FileSystemWatcher? fileWatcher;
+        private System.Threading.Timer? pollTimer;
         private StreamReader? logReader;
+
+        // Backup poll interval in case FileSystemWatcher events are delayed or dropped
+        // (common when another process, like EQ, keeps the log file open).
+        private const int PollIntervalMs = 250;
+
+        // Guards logReader itself (reading/closing). Never held while raising events,
+        // so Stop() on the UI thread can't deadlock against a Dispatcher.Invoke in a handler.
+        private readonly object readerLock = new object();
+
+        // Ensures only one read-and-process pass runs at a time, so lines are handled
+        // exactly once and in order. A caller that finds a pass in progress skips;
+        // the running pass or the next poll tick picks up anything new.
+        private readonly object processGate = new object();
         private long lastPosition = 0;
+
+        // "Your spell is interrupted." / "Your casting is interrupted." (local player; "interruped" also accepted)
+        private static readonly Regex YourSpellInterruptedRegex =
+            new Regex(@"\bYour (?:spell|casting) is interrupt?ed", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private Regex? chainMessageRegex;
         private Regex? chainImportRegex;
         private Regex? appendMacroRegex;
         private Regex? otherInterruptedRegex;
+        private Regex? healMessageRegex;
 
         public event EventHandler<string>? PvpEventDetected;
+
+        /// <summary>Optional patch heal / HoT tracker fed from "&lt;prefix&gt; patch:/elixir:/q:" messages.</summary>
+        public HealTracker? HealTracker { get; set; }
+
+        // Sender is the first word after the timestamp: "Bob tells the raid, '...'", "Bob says, '...'", "You tell ..."
+        private static readonly Regex SenderRegex = new Regex(@"^(?:\[[^\]]*\]\s+)?(?<who>[A-Za-z]+)\s", RegexOptions.Compiled);
         public event EventHandler<string>? RaidKillEventDetected;
 
         // EQ log format: [Day Mon DD HH:MM:SS YYYY] Message
@@ -48,14 +73,18 @@ namespace Rotatonator
             // This is tolerant to sanitized separators (e.g., "D&D" showing up as "D D" in some logs).
             string configuredPrefix = rotationManager.Config.ChainPrefix ?? string.Empty;
             string prefixPattern = BuildTolerantPrefixPattern(configuredPrefix);
-            string pattern = $@"^\[.*?\]\s+.+?,\s+'{prefixPattern}\s+(\d+|[A-Za-z]+)\s+CH(?:\s+-\s+([^-]+))?";
+            string pattern = $@"^\[.*?\]\s+.+?,\s+'{prefixPattern}\s+(?<pos>\d+|[A-Za-z]+)\s+CH(?:\s+-\s+(?<target>[^-]+))?";
             chainMessageRegex = new Regex(pattern, RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+            // Patch heal / HoT messages share the chain prefix: "D&D patch:2.25 %t", "D&D elixir:7 %t", "D&D q:6 %t"
+            healMessageRegex = string.IsNullOrWhiteSpace(configuredPrefix) ? null : HealMacroBuilder.BuildMessageRegex(prefixPattern);
             
             // Build regex for detecting chain import messages
-            // Pattern: Rotatonator set_chain: 111 Name1, 222 Name2, set_delay: 3
-            // Also matches delay-only format: Rotatonator set_delay: 3
+            // Pattern: Rotatonator set_chain: 111 Name1, 222 Name2, set_delay: 4.5 seconds.
+            // Also matches delay-only format: Rotatonator set_delay: 4.5 seconds.
+            // The unit is optional and may be "seconds.", "seconds" or "second" (or absent: "set_delay: 3")
             chainImportRegex = new Regex(
-                @"Rotatonator\s+(?:set_chain:\s*(.+?)\s*,\s*)?set_delay:\s*(\d+)",
+                @"Rotatonator\s+(?:set_chain:\s*(.+?)\s*,\s*)?set_delay:\s*(\d+(?:\.\d+)?)(?:\s*seconds?\.?)?",
                 RegexOptions.Compiled | RegexOptions.IgnoreCase
             );
 
@@ -65,7 +94,7 @@ namespace Rotatonator
             );
 
             otherInterruptedRegex = new Regex(
-                @"^(?:\[.*?\]\s+)?(?<healer>[A-Za-z]+)'s casting is interrupted",
+                @"^(?:\[.*?\]\s+)?(?<healer>[A-Za-z]+)'s casting is interrupt?ed",
                 RegexOptions.Compiled | RegexOptions.IgnoreCase
             );
             
@@ -85,6 +114,8 @@ namespace Rotatonator
 
             fileWatcher.Changed += OnLogFileChanged;
             fileWatcher.EnableRaisingEvents = true;
+
+            pollTimer = new System.Threading.Timer(_ => ReadNewLines(), null, PollIntervalMs, PollIntervalMs);
         }
 
         private static string BuildTolerantPrefixPattern(string configuredPrefix)
@@ -134,8 +165,54 @@ namespace Rotatonator
             return null;
         }
 
+        private bool TryProcessHealChannelMessage(string line)
+        {
+            if (HealTracker == null || healMessageRegex == null) return false;
+
+            var m = healMessageRegex.Match(line);
+            if (!m.Success) return false;
+
+            DateTime sentAt = DateTime.Now;
+            int tsEnd = line.IndexOf(']');
+            if (line.StartsWith("[") && tsEnd > 0 && DateTime.TryParse(line.Substring(1, tsEnd - 1), out var dt))
+            {
+                sentAt = dt;
+            }
+
+            string healer = "?";
+            var senderMatch = SenderRegex.Match(line);
+            if (senderMatch.Success)
+            {
+                healer = senderMatch.Groups["who"].Value;
+                if (healer.Equals("You", StringComparison.OrdinalIgnoreCase))
+                {
+                    healer = GetLocalPlayerName() ?? "You";
+                }
+            }
+
+            string kind = m.Groups["kind"].Value.ToLowerInvariant();
+            string target = m.Groups["target"].Value;
+            double value = HealMacroBuilder.ParseDouble(m.Groups["value"].Value);
+
+            if (kind == "patch")
+            {
+                DebugLog($"Patch heal: {healer} -> {target} lands in {value}s");
+                HealTracker.OnPatch(healer, target, value, sentAt);
+            }
+            else
+            {
+                int ticks = Math.Clamp((int)Math.Round(value), 1, 20);
+                DebugLog($"HoT {kind}: {healer} -> {target} {ticks} ticks");
+                HealTracker.OnHot(healer, target, kind, ticks, sentAt);
+            }
+            return true;
+        }
+
         public void Stop()
         {
+            pollTimer?.Dispose();
+            pollTimer = null;
+
             if (fileWatcher != null)
             {
                 fileWatcher.EnableRaisingEvents = false;
@@ -143,31 +220,56 @@ namespace Rotatonator
                 fileWatcher = null;
             }
 
-            logReader?.Close();
-            logReader = null;
+            lock (readerLock)
+            {
+                logReader?.Close();
+                logReader = null;
+            }
         }
 
         private void OnLogFileChanged(object sender, FileSystemEventArgs e)
         {
-            if (logReader == null) return;
+            ReadNewLines();
+        }
+
+        /// <summary>
+        /// Reads and processes any lines appended since the last read. Called from both the
+        /// FileSystemWatcher and the backup poll timer; safe to call from any thread.
+        /// </summary>
+        private void ReadNewLines()
+        {
+            if (!System.Threading.Monitor.TryEnter(processGate))
+                return;
 
             try
             {
                 var newLines = new List<(string line, DateTime? logTime)>();
-                string? line;
-                while ((line = logReader.ReadLine()) != null)
+                lock (readerLock)
                 {
-                    // Parse timestamp from log line (format: [Day Mon DD HH:MM:SS YYYY])
-                    DateTime? logTime = null;
-                    int tsEnd = line.IndexOf(']');
-                    if (line.StartsWith("[") && tsEnd > 0)
+                    if (logReader == null) return;
+
+                    // Skip the read entirely if the file hasn't grown
+                    if (logReader.BaseStream.Length <= lastPosition) return;
+
+                    string? line;
+                    while ((line = logReader.ReadLine()) != null)
                     {
-                        string ts = line.Substring(1, tsEnd - 1);
-                        if (DateTime.TryParse(ts, out var dt))
-                            logTime = dt;
+                        // Parse timestamp from log line (format: [Day Mon DD HH:MM:SS YYYY])
+                        DateTime? logTime = null;
+                        int tsEnd = line.IndexOf(']');
+                        if (line.StartsWith("[") && tsEnd > 0)
+                        {
+                            string ts = line.Substring(1, tsEnd - 1);
+                            if (DateTime.TryParse(ts, out var dt))
+                                logTime = dt;
+                        }
+                        newLines.Add((line, logTime));
                     }
-                    newLines.Add((line, logTime));
+                    lastPosition = logReader.BaseStream.Position;
                 }
+
+                // Process outside readerLock (handlers may Dispatcher.Invoke to the UI thread),
+                // but still inside processGate so lines are handled once and in order.
                 // Add all new lines to buffer first
                 foreach (var entry in newLines)
                 {
@@ -185,11 +287,14 @@ namespace Rotatonator
                 {
                     ProcessLogLine(entry.line);
                 }
-                lastPosition = logReader.BaseStream.Position;
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Error reading log: {ex.Message}");
+            }
+            finally
+            {
+                System.Threading.Monitor.Exit(processGate);
             }
         }
 
@@ -227,19 +332,20 @@ namespace Rotatonator
             // Check for spell interrupt messages:
             // 1) "Your spell is interrupted." (local player)
             // 2) "<HealerName>'s casting is interrupted." (other healer in chain)
-            if (line.Contains("Your spell is interrupted", StringComparison.OrdinalIgnoreCase) ||
-                line.Contains("Your casting is interrupted", StringComparison.OrdinalIgnoreCase))
+            // ("interruped" is also accepted.)
+            if (YourSpellInterruptedRegex.IsMatch(line))
             {
                 string? localPlayer = GetLocalPlayerName();
                 if (!string.IsNullOrWhiteSpace(localPlayer))
                 {
                     DebugLog($"Local player interrupt detected for {localPlayer}: {line}");
                     rotationManager.OnHealInterrupted(localPlayer);
+                    HealTracker?.OnInterrupted(localPlayer);
                 }
                 return;
             }
 
-            if (otherInterruptedRegex != null && line.Contains("casting is interrupted", StringComparison.OrdinalIgnoreCase))
+            if (otherInterruptedRegex != null && line.Contains("casting is interrup", StringComparison.OrdinalIgnoreCase))
             {
                 var interruptMatch = otherInterruptedRegex.Match(line);
                 if (interruptMatch.Success)
@@ -249,9 +355,16 @@ namespace Rotatonator
                     {
                         DebugLog($"Healer interrupt detected for {interruptedHealer}: {line}");
                         rotationManager.OnHealInterrupted(interruptedHealer);
+                        HealTracker?.OnInterrupted(interruptedHealer);
                     }
                     return;
                 }
+            }
+
+            // Patch heal / HoT messages (any channel, identified by chain prefix + token).
+            if (HealTracker != null && TryProcessHealChannelMessage(line))
+            {
+                return;
             }
 
             // Check for chain import message first
@@ -263,8 +376,12 @@ namespace Rotatonator
                     string? chainData = importMatch.Groups[1].Success ? importMatch.Groups[1].Value : null;
                     string delayStr = importMatch.Groups[2].Value;
                     
-                    if (int.TryParse(delayStr, out int delay))
+                    // set_delay accepts tenths ("3" or "4.5")
+                    if (double.TryParse(delayStr, System.Globalization.NumberStyles.Float,
+                                        System.Globalization.CultureInfo.InvariantCulture, out double parsedDelay) &&
+                        parsedDelay > 0)
                     {
+                        double delay = Math.Round(parsedDelay, 1);
                         if (!string.IsNullOrEmpty(chainData))
                         {
                             // Full chain import with both chain and delay
@@ -313,9 +430,10 @@ namespace Rotatonator
             if (match.Success)
             {
                 // Extract the position string (111, 222, AAA, BBB, etc.)
-                string positionStr = match.Groups[1].Value;
-                string targetName = match.Groups.Count > 2 && match.Groups[2].Success 
-                    ? match.Groups[2].Value.Trim() 
+                string positionStr = match.Groups["pos"].Value;
+                // Trim the message's closing quote when the target is the last field ("CH - Tank'")
+                string targetName = match.Groups["target"].Success
+                    ? match.Groups["target"].Value.Trim().TrimEnd('\'').Trim()
                     : "";
 
                 int position = PositionHelper.StringToPosition(positionStr);
@@ -382,6 +500,8 @@ namespace Rotatonator
                     {
                     }
                 }
+
+                HealTracker?.NoteChTarget(targetName);
 
                 // NPC detection: if targetName contains a space, treat as NPC
                 bool isNpcTarget = !string.IsNullOrWhiteSpace(targetName) && targetName.Contains(' ');

@@ -146,15 +146,16 @@ namespace Rotatonator
                     {
                         LastAppliedTimestamp = data.Timestamp;
 
-                        int delayInt = (int)Math.Round(data.Interval);
-                        if (delayInt <= 0) delayInt = 6;
+                        // Interval in tenths of a second
+                        double delay = Math.Round(data.Interval, 1);
+                        if (delay <= 0) delay = 6.0;
 
                         SyncStatusChanged?.Invoke(this, $"Cloud update received: {data.Healers.Count} healers");
 
                         ChainUpdatedFromCloud?.Invoke(this, new ChainImportEventArgs
                         {
                             Healers = data.Healers,
-                            Delay = delayInt
+                            Delay = delay
                         });
 
                         return true;

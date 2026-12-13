@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-12
+
+### Added
+- **Patch Heal & HoT Tracking** (new "🩹 Heal Tracking" tab):
+  - Healers add one generated line to their heal macro, right after `/cast`. It works in any channel, like CH macros, because the parser looks for the chain prefix plus a token. The channel is free text: `rs` (default), `say`, `3`, and so on.
+  - Patch: `<prefix> patch:<castSec> %t | <label>`, e.g. `/3 D&D patch:2.25 %t | Supernal Light`.
+  - HoT: `<prefix> elixir:<ticks> %t` or `<prefix> q:<ticks> %t`, e.g. `/rs D&D q:7 %t | Quiescence`.
+  - Patch spells: Supernal Light, Infusion and Tnarg's Mending (3.75s, hasteable), Remedy (1.8s, not hasteable), Light of Nife (1.0s, not hasteable). Spell haste focus can be None, 20% or 30%, plus BoFA at +10%, capped at 40% (2.25s).
+  - HoT ticks: base 4, +2 for max AAs, +1 for Ambivalence/Chrono focus (4-7 ticks, 6s each).
+  - Only the last CH target (the tank) is tracked. A new player CH target clears all tracking; NPC CH targets are ignored. Heals on anyone else are ignored.
+  - Overlay strip of at most 2 lines: the tank's HoT (type, caster, time left) and incoming patch heals (caster, time to land). A new HoT replaces the old one outright, so only the newest HoT is shown. Interrupts remove pending patches.
+- **Ported from PR #4 (richk69)**, without its fixed per-member slots or its "begins to cast"/ERROR bars, so non-chain CHs (`D&D zzz`) still show and patch heals don't trigger false errors:
+  - Chain interval in tenths (1.0–10.0). The value can be typed, and the +/− buttons repeat when held. Exports now read `set_delay: 4.5 seconds.`. The parser accepts that form and the old `set_delay: 3`, but older clients read `4.5` as 4. Cloud sync keeps tenths. A perfect-CH score at a fractional interval accepts either whole second around it.
+  - Overlay: countdowns in tenths with a 50 ms refresh, including "YOU'RE NEXT!".
+  - Overlay: Δ after each bar, the time since the previous CH that landed. Interrupted CHs are skipped, and later bars are re-measured if an interrupt arrives after them.
+  - Overlay: a "Next gap" line for the next landing gap of at least 110% of the interval. Gaps that are still open show `+`.
+  - Overlay: "Your position: 0" shown in red.
+  - Overlay: the INTERRUPTED bar stays until the cast would have finished (at least 2 s). It flashes only for the first 1.5 s, and not at all when blinking is disabled.
+  - Log reading: a 250 ms backup poll alongside FileSystemWatcher, with locking.
+  - Parser: the "interruped" spelling is accepted, and the closing quote is trimmed from CH target names.
+  - Build: Release builds also produce `bin/Release/Rotatonator-v<Version>.zip`.
+  - Web parity:
+    - `set_delay` regex and tenths parsing (`LogMonitor.cs`, `CloudSyncService.cs`).
+    - Interrupt spelling (`LogMonitor.cs`).
+    - Target quote trim (`LogMonitor.cs`).
+    - Cast history, Δ and gap math (`RotationManager.cs`: `ComputeDelta`, `GetNextLargeGap`).
+    - Tenths score tolerance (`HealScoreTracker.cs`).
+- **Always show N heal bars** setting (Features & Alerts; 0–8, default 0). The overlay reserves room for N CH cards so its height stays fixed as healers come and go. More active heals than N still grow it. It applies live. Display only, with no parser or timing impact. Web parity: reserve `N × card height` in the heal list (desktop: `UpdateReservedHealBars` in `Rotatonator/OverlayWindow.xaml.cs`).
+- **Heal tracking audio alerts** (Heal Tracking tab, both off by default): say "patch" when a patch heal on the tank is detected, and "HoT fade" 3 seconds before the tank's HoT ends. A new HoT cancels the old one's fade alert, so you never hear "HoT fade" for an overwritten HoT. A tank change also cancels it. The alerts work with the overlay closed. Web parity: one fade timer per tank HoT, replaced on every new HoT and cleared on tank change (desktop: `Rotatonator/Services/HealTracker.cs`, `Rotatonator/MainWindow.xaml.cs`).
+- **Disable all blinking** option (Alerts & Notifications). With it on, the "YOU'RE NEXT" countdown still counts down but the overlay background doesn't flash, and interrupted cast bars show steady red instead of flashing. It takes effect right away, even during a running rotation. Web parity: add a matching `DisableBlinking` setting that gates the warning flash and the interrupt flash (desktop: `Rotatonator/OverlayWindow.xaml.cs`, `Rotatonator/Models/RotationConfig.cs`).
+
+### Web parity
+- Desktop refs: `Rotatonator/Services/HealMacroBuilder.cs` (spell table, haste/tick math, `BuildMessageRegex`), `Rotatonator/Services/HealTracker.cs` (tank-only rules), `Rotatonator/Services/LogMonitor.cs` (`TryProcessHealChannelMessage`, interrupt + CH-target forwarding).
+- Web needs: the same `patch:`/`elixir:`/`q:` parsing after the tolerant chain prefix, sender extraction (`You` = local player), and the tracker rules (tank = last player CH target and a change clears state; one pending patch per healer; one HoT on the tank, and a new one replaces it). The parser is behavior-critical, so keep the tokens identical.
+
 ## [1.6.1] - 2026-09-27
 
 ### Added

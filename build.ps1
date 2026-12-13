@@ -39,5 +39,6 @@ Write-Host ""
 Write-Host "Build successful!" -ForegroundColor Green
 Write-Host ""
 Write-Host "Executable location: Rotatonator\bin\Release\net8.0-windows\Rotatonator.exe" -ForegroundColor Yellow
+Write-Host "Release package:     Rotatonator\bin\Release\Rotatonator-v<version>.zip" -ForegroundColor Yellow
 Write-Host ""
 Read-Host "Press Enter to exit"
